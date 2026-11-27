@@ -1,7 +1,7 @@
 "use strict";
 const app=document.querySelector("#app"), modal=document.querySelector("#modal"),
   modalTitle=document.querySelector("#modalTitle"),modalBody=document.querySelector("#modalBody");
-let state={page:location.pathname==="/manageCenter"?"admin":location.pathname==="/logs"?"logs":"files",path:"",q:"",pageNo:1,pageSize:20,sort:"name",order:"asc",selected:new Set(),uploadMessage:"",logFilter:{username:"",action:"",result:"",start:"",end:""},sideCollapsed:localStorage.getItem("httpserver.side")==="1"};
+let state={page:location.pathname==="/manageCenter"?"admin":location.pathname==="/logs"?"logs":location.pathname==="/shares"?"shares":"files",path:"",q:"",pageNo:1,pageSize:20,sort:"name",order:"asc",selected:new Set(),uploadMessage:"",logFilter:{username:"",action:"",result:"",start:"",end:""},sideCollapsed:localStorage.getItem("httpserver.side")==="1"};
 let user=null, pending=0, lastRetry=null;
 const token=()=>sessionStorage.getItem("httpserver.token")||"";
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -36,18 +36,19 @@ function passwordPage(required=false){
 }
 const NAV_ICONS={
   files:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  shares:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.7 10.6 6.5-4.2M8.7 13.4l6.5 4.2"/></svg>',
   admin:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 8h9M19 8h1M4 16h1M11 16h9"/><circle cx="16" cy="8" r="2.6"/><circle cx="8" cy="16" r="2.6"/></svg>',
   logs:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M6 3h9l4 4v14H6z"/><path d="M9 11h7M9 15h7"/></svg>'
 };
 const navItem=(page,label)=>`<button type="button" class="navitem${state.page===page?" active":""}" data-action="nav" data-value="${page}" data-tip="${label}">${NAV_ICONS[page]}<span>${label}</span></button>`;
 function shell(){
-  app.innerHTML=`<div class="shell${state.sideCollapsed?" side-collapsed":""}"><aside class="side"><button type="button" class="sideToggle" data-action="toggleSide" data-tip="${state.sideCollapsed?"展开边栏":"收缩边栏"}" aria-label="收缩或展开侧边栏">${state.sideCollapsed?"»":"«"}</button><div class="logo">Http<span>Server</span></div><div class="nav">${navItem("files","文件浏览")}${user.role==="admin"?navItem("admin","管理中心")+navItem("logs","日志"):""}</div></aside><div class="user-panel"><div class="welcome">欢迎，${esc(user.username)}</div>${button("修改密码","password")}${button("退出","logout")}</div><main class="main" id="main"></main></div>`;
+  app.innerHTML=`<div class="shell${state.sideCollapsed?" side-collapsed":""}"><aside class="side"><button type="button" class="sideToggle" data-action="toggleSide" data-tip="${state.sideCollapsed?"展开边栏":"收缩边栏"}" aria-label="收缩或展开侧边栏">${state.sideCollapsed?"»":"«"}</button><div class="logo">Http<span>Server</span></div><div class="nav">${navItem("files","文件浏览")}${navItem("shares","分享管理")}${user.role==="admin"?navItem("admin","管理中心")+navItem("logs","日志"):""}</div></aside><div class="user-panel"><div class="welcome">欢迎，${esc(user.username)}</div>${button("修改密码","password")}${button("退出","logout")}</div><main class="main" id="main"></main></div>`;
 }
 async function render(){if(!user)return login();if(user.must_change_password)return passwordPage(true);if((state.page==="admin"||state.page==="logs")&&user.role!=="admin"){state.page="files";history.replaceState(null,"","/files");notice("浏览和下载权限不包含管理权限，已返回文件页。",true)}shell();await refresh()}
 async function refresh(loadingText="正在加载…"){
   const main=document.querySelector("#main");if(!main)return;
   main.innerHTML=`<p role="status">${esc(loadingText)}</p>`;
-  try{if(state.page==="admin")await admin();else if(state.page==="logs")await logsPage();else await files();lastRetry=null}
+  try{if(state.page==="admin")await admin();else if(state.page==="logs")await logsPage();else if(state.page==="shares")await shareManagement();else await files();lastRetry=null}
   catch(e){if(document.querySelector("#main"))main.innerHTML=`<div class="card" style="padding:20px"><p class="error" role="alert">${esc(e.message)}</p>${button("重试","refresh")}</div>`;lastRetry=refresh;notice(e.message,true)}
 }
 function crumbs(){
@@ -59,7 +60,14 @@ async function files(){
   const [d,health]=await Promise.all([api("/api/files?path="+encodeURIComponent(state.path)+"&q="+encodeURIComponent(state.q)+"&page="+state.pageNo+"&page_size="+state.pageSize+"&sort="+state.sort+"&order="+state.order),user.role==="admin"?api("/api/health").catch(()=>null):Promise.resolve(null)]);
   if(!state.q)state.path=d.path;
   state.pageNo=Math.min(d.pages,Math.max(1,state.pageNo));
-  document.querySelector("#main").innerHTML=`<div class="top"><h1>文件浏览</h1></div>${user.role==="admin"?healthBar(health):""}<form id="searchForm" class="bar"><input class="input search" name="q" aria-label="搜索文件名" value="${esc(state.q)}" maxlength="256" placeholder="文件名搜索，支持 * 和 ?"><button class="btn">搜索</button>${button("清除","clear")}${button("刷新","refresh")}</form><div class="bar"><label>排序 <select class="input" id="sortSelect"><option value="name" ${state.sort==="name"?"selected":""}>名称</option><option value="size" ${state.sort==="size"?"selected":""}>大小</option><option value="modified" ${state.sort==="modified"?"selected":""}>修改时间</option><option value="type" ${state.sort==="type"?"selected":""}>类型</option></select></label><label>顺序 <select class="input" id="orderSelect"><option value="asc" ${state.order==="asc"?"selected":""}>升序</option><option value="desc" ${state.order==="desc"?"selected":""}>降序</option></select></label>${button("上传文件","pickUpload")}${button("上传文件夹","pickFolder")}${button("新建文件夹","newFolder")}${button("回收站","recycle")}${state.selected.size?button("下载所选","downloadBatch")+button("移动","moveBatch")+button("删除所选","deleteBatch","","danger"):""}<input id="uploadFiles" type="file" multiple hidden><input id="uploadFolder" type="file" webkitdirectory multiple hidden></div><div id="uploadProgress" class="statusline" ${state.uploadMessage?"":"hidden"}>${esc(state.uploadMessage)}</div><div class="card" style="padding:16px"><div>${crumbs()}<p class="muted">共 ${d.total} 项</p></div><div class="scroll"><table class="table"><thead><tr><th><input id="selectAll" type="checkbox" aria-label="选择本页"></th><th>名称</th><th>路径</th><th>大小</th><th>修改时间</th><th>操作</th></tr></thead><tbody>${d.items.map(x=>`<tr><td><input type="checkbox" data-select="${esc(x.path)}" ${state.selected.has(x.path)?"checked":""}></td><td>${x.type==="folder"?button("📁 "+x.name,"folder",x.path):esc(x.name)}</td><td>${esc(x.path)}</td><td>${x.type==="folder"?"—":fmt(x.size)}</td><td>${x.modified?new Date(x.modified*1000).toLocaleString():"—"}</td><td class="actions">${x.can_view?button("预览","view",x.path):""}${button(x.type==="folder"?"打包下载":"下载","download",x.path)}${x.can_modify?button("改名","rename",x.path):""}${x.can_delete?button("删除","deleteItem",x.path,"danger"):""}${user.role==="admin"?button(x.hidden?"取消隐藏":"隐藏","hide",x.path):""}</td></tr>`).join("")||'<tr><td colspan="6" class="empty">没有符合条件的文件，或没有可访问的共享目录。</td></tr>'}</tbody></table></div><div class="paging"><span>第 ${d.page}/${d.pages} 页</span><div>${d.page>1?button("上一页","page",String(d.page-1)):""}${d.page<d.pages?button("下一页","page",String(d.page+1)):""}</div></div></div>`;
+  document.querySelector("#main").innerHTML=`<div class="top"><h1>文件浏览</h1></div>${user.role==="admin"?healthBar(health):""}<form id="searchForm" class="bar"><input class="input search" name="q" aria-label="搜索文件名" value="${esc(state.q)}" maxlength="256" placeholder="文件名搜索，支持 * 和 ?"><button class="btn">搜索</button>${button("清除","clear")}${button("刷新","refresh")}</form><div class="bar"><label>排序 <select class="input" id="sortSelect"><option value="name" ${state.sort==="name"?"selected":""}>名称</option><option value="size" ${state.sort==="size"?"selected":""}>大小</option><option value="modified" ${state.sort==="modified"?"selected":""}>修改时间</option><option value="type" ${state.sort==="type"?"selected":""}>类型</option></select></label><label>顺序 <select class="input" id="orderSelect"><option value="asc" ${state.order==="asc"?"selected":""}>升序</option><option value="desc" ${state.order==="desc"?"selected":""}>降序</option></select></label>${button("上传文件","pickUpload")}${button("上传文件夹","pickFolder")}${button("新建文件夹","newFolder")}${button("回收站","recycle")}${d.can_share?button("分享当前目录","share",state.path):""}${state.selected.size?button("下载所选","downloadBatch")+button("移动","moveBatch")+button("删除所选","deleteBatch","","danger"):""}<input id="uploadFiles" type="file" multiple hidden><input id="uploadFolder" type="file" webkitdirectory multiple hidden></div><div id="uploadProgress" class="statusline" ${state.uploadMessage?"":"hidden"}>${esc(state.uploadMessage)}</div><div class="card" style="padding:16px"><div>${crumbs()}<p class="muted">共 ${d.total} 项</p></div><div class="scroll"><table class="table"><thead><tr><th><input id="selectAll" type="checkbox" aria-label="选择本页"></th><th>名称</th><th>路径</th><th>大小</th><th>修改时间</th><th>操作</th></tr></thead><tbody>${d.items.map(x=>`<tr><td><input type="checkbox" data-select="${esc(x.path)}" ${state.selected.has(x.path)?"checked":""}></td><td>${x.type==="folder"?button("📁 "+x.name,"folder",x.path):esc(x.name)}</td><td>${esc(x.path)}</td><td>${x.type==="folder"?"—":fmt(x.size)}</td><td>${x.modified?new Date(x.modified*1000).toLocaleString():"—"}</td><td class="actions">${x.can_view?button("预览","view",x.path):""}${button(x.type==="folder"?"打包下载":"下载","download",x.path)}${x.can_share?button("分享","share",x.path):""}${x.can_modify?button("改名","rename",x.path):""}${x.can_delete?button("删除","deleteItem",x.path,"danger"):""}${user.role==="admin"?button(x.hidden?"取消隐藏":"隐藏","hide",x.path):""}</td></tr>`).join("")||'<tr><td colspan="6" class="empty">没有符合条件的文件，或没有可访问的共享目录。</td></tr>'}</tbody></table></div><div class="paging"><span>第 ${d.page}/${d.pages} 页</span><div>${d.page>1?button("上一页","page",String(d.page-1)):""}${d.page<d.pages?button("下一页","page",String(d.page+1)):""}</div></div></div>`;
+}
+async function shareManagement(){
+  const rows=await api("/api/shares"),labels={active:"有效",expired:"已过期",revoked:"已撤销",limit_reached:"次数用尽"};
+  document.querySelector("#main").innerHTML=`<div class="top"><h1>分享管理</h1></div><p class="muted">查看链接状态、访问次数和最近访问时间。分享地址仅在创建时展示。</p><div class="card" style="padding:16px"><div class="scroll"><table class="table"><thead><tr><th>名称</th><th>类型</th><th>创建者</th><th>状态</th><th>访问次数</th><th>有效期至</th><th>最近访问</th><th>选项</th><th>操作</th></tr></thead><tbody>${rows.map(x=>`<tr><td>${esc(x.name)}</td><td>${x.type==="folder"?"文件夹":"文件"}</td><td>${esc(x.creator)}</td><td>${labels[x.status]||x.status}</td><td>${x.access_count} / ${x.max_accesses??"不限"}</td><td>${new Date(x.expires_at*1000).toLocaleString()}</td><td>${x.last_access_at?new Date(x.last_access_at*1000).toLocaleString():"尚无访问"}</td><td>${x.password_required?"密码保护 · ":""}${x.allow_download?"可下载":"仅预览"}</td><td>${x.status==="active"||x.status==="limit_reached"?button("撤销","revokeShare",x.id,"danger"):"—"}</td></tr>`).join("")||'<tr><td colspan="9" class="empty">还没有分享链接。可在文件列表中选择文件或文件夹创建分享。</td></tr>'}</tbody></table></div></div>`;
+}
+function shareDialog(path){
+  showModal("创建临时分享",`<form id="shareForm" data-path="${esc(path)}"><p>链接只允许访问选定的文件或文件夹。</p><label>有效期<select class="input" name="expires_in_hours"><option value="1">1 小时</option><option value="24" selected>24 小时</option><option value="72">3 天</option><option value="168">7 天</option><option value="720">30 天</option></select></label><p><label>最多访问次数<select class="input" name="max_accesses"><option value="1">1 次</option><option value="5">5 次</option><option value="10" selected>10 次</option><option value="50">50 次</option><option value="100">100 次</option><option value="">不限</option></select></label></p><label>访问密码（可选，至少 4 个字符）<input class="input" name="password" type="password" maxlength="128" autocomplete="new-password"></label><p><label><input type="checkbox" name="allow_download" checked> 允许下载</label></p><p class="muted">访问次数按首次打开链接的浏览器会话计算；同一会话 30 分钟内继续访问不重复计数。</p><button class="btn" type="submit">创建链接</button><p id="modalError" class="error"></p></form>`);
 }
 function showModal(title,html){modalTitle.textContent=title;modalBody.innerHTML=html;modal.classList.remove("hidden")}
 let conflictResolve=null;
@@ -135,7 +143,7 @@ async function userEditor(id){
 }
 async function aclEditor(rootId){
   const entries=await api("/api/admin/share-roots/"+rootId+"/permissions");
-  showModal("共享目录权限",`<p>按用户覆盖默认权限；每次文件操作都会在服务端重新检查权限。</p>${entries.map(e=>`<form class="aclForm" data-root="${rootId}" data-user="${e.user_id}"><b>${esc(e.username)}</b><p>${["browse","download","upload","modify","delete"].map((k,i)=>`<label><input type="checkbox" name="${k}" ${e[k]?"checked":""}>${["浏览","下载","上传","修改","删除"][i]}</label> `).join("")}</p><button class="btn">保存权限</button></form>`).join("")||"<p>请先创建普通用户。</p>"}`);
+  showModal("共享目录权限",`<p>按用户覆盖默认权限；每次文件操作都会在服务端重新检查权限。</p>${entries.map(e=>`<form class="aclForm" data-root="${rootId}" data-user="${e.user_id}"><b>${esc(e.username)}</b><p>${["browse","download","upload","modify","delete","share"].map((k,i)=>`<label><input type="checkbox" name="${k}" ${e[k]?"checked":""}>${["浏览","下载","上传","修改","删除","分享"][i]}</label> `).join("")}</p><button class="btn">保存权限</button></form>`).join("")||"<p>请先创建普通用户。</p>"}`);
 }
 async function rootEditor(id){
   const entries=await api("/api/admin/share-roots"),r=entries.find(x=>x.id===+id);
@@ -162,8 +170,12 @@ document.addEventListener("submit",async event=>{
       closeModal();notice("用户保存成功");await refresh();
     }else if(form.id==="rootForm"||form.id==="editRootForm"){
       const id=form.dataset.id;await api("/api/admin/share-roots"+(id?"/"+id:""),{...json({name:data.get("name"),path:data.get("path")}),method:id?"PUT":"POST"});closeModal();notice("共享目录已保存");await refresh();
+    }else if(form.id==="shareForm"){
+      const max=data.get("max_accesses");
+      const d=await api("/api/shares",{...json({path:form.dataset.path,expires_in_hours:+data.get("expires_in_hours"),max_accesses:max?+max:null,password:data.get("password"),allow_download:data.has("allow_download")}),method:"POST"});
+      showModal("分享链接已创建",`<p>请立即复制或扫码保存链接。链接凭据仅在创建时显示。</p><div class="formrow"><input id="shareLinkValue" class="input" readonly value="${esc(d.url)}">${button("复制链接","copyShare",d.url)}</div><p><img class="shareqr" src="${esc(d.qr_data_url)}" alt="分享链接二维码"></p><p class="muted">有效期至 ${new Date(d.expires_at*1000).toLocaleString()} · ${d.max_accesses===null?"不限访问次数":`最多 ${d.max_accesses} 次`}${d.password_required?" · 已设置访问密码":""}</p>`);
     }else if(form.classList.contains("aclForm")){
-      const body=Object.fromEntries(["browse","download","upload","modify","delete"].map(k=>[k,data.has(k)]));
+      const body=Object.fromEntries(["browse","download","upload","modify","delete","share"].map(k=>[k,data.has(k)]));
       await api("/api/admin/share-roots/"+form.dataset.root+"/permissions/"+form.dataset.user,{...json(body),method:"PUT"});notice("权限已更新");
     }
   }catch(error){const display=form.querySelector("#formError,#modalError");if(display)display.textContent=error.message;notice(error.message,true)}
@@ -173,13 +185,16 @@ document.addEventListener("click",async event=>{
   const b=event.target.closest("[data-action]");if(!b)return;const value=b.dataset.value;b.disabled=true;
   try{
     switch(b.dataset.action){
-      case "nav":state.page=value;state.path="";state.q="";history.replaceState(null,"",value==="admin"?"/manageCenter":value==="logs"?"/logs":"/files");await render();break;
+      case "nav":state.page=value;state.path="";state.q="";history.replaceState(null,"",value==="admin"?"/manageCenter":value==="logs"?"/logs":value==="shares"?"/shares":"/files");await render();break;
       case "logReset":state.logFilter={username:"",action:"",result:"",start:"",end:""};await refresh();break;
       case "toggleSide":{state.sideCollapsed=!state.sideCollapsed;localStorage.setItem("httpserver.side",state.sideCollapsed?"1":"0");document.querySelector(".shell").classList.toggle("side-collapsed",state.sideCollapsed);b.textContent=state.sideCollapsed?"»":"«";b.setAttribute("data-tip",state.sideCollapsed?"展开边栏":"收缩边栏");break;}
       case "closePassword":if(user&&!user.must_change_password){await render()}else{forget();login()}break;
       case "logout":await api("/api/logout",{method:"POST"});forget();login();notice("已安全退出");break;
       case "password":passwordPage();break;
       case "folder":state.path=value;state.q="";state.pageNo=1;await refresh();break;
+      case "share":shareDialog(value);break;
+      case "copyShare":try{await navigator.clipboard.writeText(value);notice("分享链接已复制")}catch{prompt("复制分享链接",value)}break;
+      case "revokeShare":if(confirm("撤销后该链接立即失效，确认继续？")){await api("/api/shares/"+value,{method:"DELETE"});notice("分享链接已撤销");await refresh()}break;
       case "refresh":await refresh();break;
       case "clear":state.q="";state.pageNo=1;await refresh();break;
       case "page":state.pageNo=+value;await refresh();break;

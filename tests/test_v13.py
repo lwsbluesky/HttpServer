@@ -385,7 +385,7 @@ def test_visibility_inherited_in_list_and_search(env):
 
 def test_healthy_and_degraded_status(env,monkeypatch):
     r=env["client"].get("/api/health")
-    assert r.status_code==200 and r.json()["version"]=="1.4.0.0" and r.json()["disk_free_bytes"]>0
+    assert r.status_code==200 and r.json()["version"]=="1.5.0.0" and r.json()["disk_free_bytes"]>0
     monkeypatch.setattr(server,"database",lambda:(_ for _ in ()).throw(sqlite3.OperationalError("broken")))
     r=env["client"].get("/api/health")
     assert r.status_code==503 and r.json()["status"]=="degraded" and "broken" not in r.text

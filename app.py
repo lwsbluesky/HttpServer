@@ -1,5 +1,6 @@
-"""HttpServer 1.4: local file sharing with bounded work and file management."""
+"""HttpServer 1.5: local file sharing with bounded work and temporary share links."""
 import asyncio
+import base64
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
@@ -30,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-APP_VERSION = "1.4.0.0"
+APP_VERSION = "1.5.0.0"
 EXE_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", EXE_DIR))
 DATA = Path(os.getenv("HTTPSERVER_DATA_DIR", str(EXE_DIR / "data"))).resolve()
@@ -69,7 +70,9 @@ ZIP_MAX_SECONDS = 120
 ZIP_MAX_FILES = 100_000
 WORK_MAX_SECONDS = 30
 AUDIT_MAX_ROWS = 50_000
-PERMISSIONS = ("browse", "download", "upload", "modify", "delete")
+PERMISSIONS = ("browse", "download", "upload", "modify", "delete", "share")
+SHARE_VISIT_TTL_SECONDS = 30 * 60
+MAX_SHARE_LINKS_PER_USER = 1000
 TEXT_EXTENSIONS = {".txt", ".log", ".md", ".json", ".xml", ".csv", ".tsv", ".ini", ".cfg", ".conf", ".yaml", ".yml", ".html", ".htm", ".css", ".js", ".ts", ".py", ".java", ".c", ".cpp", ".h", ".hpp", ".sql", ".rtf", ".properties", ".sh", ".bat", ".ps1", ".toml"}
 VIEW_EXTENSIONS = TEXT_EXTENSIONS | {".pdf"}
 LOGGER = logging.getLogger("httpserver")
@@ -166,7 +169,22 @@ def init_db():
           root_id INTEGER NOT NULL REFERENCES share_roots(id) ON DELETE CASCADE,
           browse INTEGER NOT NULL, download INTEGER NOT NULL,
           upload INTEGER NOT NULL DEFAULT 0, modify INTEGER NOT NULL DEFAULT 0,
-          "delete" INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(user_id,root_id));
+          "delete" INTEGER NOT NULL DEFAULT 0, share INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY(user_id,root_id));
+        CREATE TABLE IF NOT EXISTS share_links (
+          id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL,
+          root_id INTEGER NOT NULL REFERENCES share_roots(id) ON DELETE CASCADE,
+          target_path TEXT NOT NULL, target_type TEXT NOT NULL,
+          creator_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          created_at REAL NOT NULL, expires_at REAL NOT NULL,
+          max_accesses INTEGER, access_count INTEGER NOT NULL DEFAULT 0,
+          password_hash TEXT, allow_download INTEGER NOT NULL DEFAULT 1,
+          revoked_at REAL, last_access_at REAL);
+        CREATE TABLE IF NOT EXISTS share_visits (
+          share_id TEXT NOT NULL REFERENCES share_links(id) ON DELETE CASCADE,
+          visitor_hash TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+          PRIMARY KEY(share_id,visitor_hash));
+        CREATE INDEX IF NOT EXISTS share_creator ON share_links(creator_id,created_at);
         CREATE TABLE IF NOT EXISTS audit_logs (
           id INTEGER PRIMARY KEY, username TEXT, action TEXT NOT NULL, path TEXT NOT NULL,
           result TEXT NOT NULL, client_ip TEXT, detail TEXT NOT NULL, created_at REAL NOT NULL);
@@ -184,6 +202,9 @@ def init_db():
             c.execute("ALTER TABLE users ADD COLUMN can_rename INTEGER NOT NULL DEFAULT 0")
         if "can_delete" not in columns:
             c.execute("ALTER TABLE users ADD COLUMN can_delete INTEGER NOT NULL DEFAULT 0")
+        permission_columns = {r[1] for r in c.execute("PRAGMA table_info(root_permissions)")}
+        if "share" not in permission_columns:
+            c.execute("ALTER TABLE root_permissions ADD COLUMN share INTEGER NOT NULL DEFAULT 0")
         if first_install:
             for name, password, role in (("admin", "admin123", "admin"), ("guest", "guest123", "user")):
                 c.execute("INSERT INTO users(username,password,role,must_change_password) VALUES(?,?,?,0)",
@@ -195,7 +216,7 @@ def init_db():
         if not c.execute("SELECT 1 FROM settings WHERE key='removed_program_root'").fetchone():
             c.execute("DELETE FROM share_roots WHERE name='程序目录'")
             c.execute("INSERT INTO settings VALUES('removed_program_root','1')")
-        c.execute("PRAGMA user_version=1400")
+        c.execute("PRAGMA user_version=1500")
 
 init_db()
 DUMMY_HASH = hash_password(secrets.token_urlsafe(24))
@@ -330,7 +351,8 @@ def permissions(user, root_id):
     if row:
         return {key: bool(row[key]) for key in PERMISSIONS}
     return {"browse": bool(user["can_browse"]), "download": bool(user["can_download"]),
-            "upload": False, "modify": bool(user.get("can_rename")), "delete": bool(user.get("can_delete"))}
+            "upload": False, "modify": bool(user.get("can_rename")), "delete": bool(user.get("can_delete")),
+            "share": False}
 
 def check_permission(user, root_id, action):
     if not permissions(user, root_id)[action]:
@@ -467,6 +489,7 @@ def list_files(user, value="", query="", page=1, page_size=20, sort="name", orde
                 perm_cache[rid] = permissions(user, rid)
             item["can_modify"] = perm_cache[rid]["modify"]
             item["can_delete"] = perm_cache[rid]["delete"]
+            item["can_share"] = perm_cache[rid]["share"]
         return page_result(result, page, page_size, sort, order, "", True)
     if not value:
         shared = [entry for entry in roots() if permissions(user, entry["id"])["browse"]]
@@ -481,7 +504,8 @@ def list_files(user, value="", query="", page=1, page_size=20, sort="name", orde
                 perms = permissions(user, entry["id"])
                 items.append({"name": entry["name"], "path": vp, "type": "folder", "size": 0,
                               "modified": 0, "extension": "", "can_view": False, "hidden": is_hidden(vp, hidden),
-                              "can_modify": perms["modify"], "can_delete": perms["delete"]})
+                              "can_modify": perms["modify"], "can_delete": perms["delete"],
+                              "can_share": perms["share"]})
             return page_result(items, page, page_size, sort, order, "", False)
     path, root_id, _ = resolve_path(value)
     check_permission(user, root_id, "browse")
@@ -504,7 +528,10 @@ def list_files(user, value="", query="", page=1, page_size=20, sort="name", orde
     for item in items:
         item["can_modify"] = perms["modify"]
         item["can_delete"] = perms["delete"]
-    return page_result(items, page, page_size, sort, order, value, False)
+        item["can_share"] = perms["share"]
+    result = page_result(items, page, page_size, sort, order, value, False)
+    result["can_share"] = perms["share"]
+    return result
 
 class CountedFileResponse(FileResponse):
     # Real-time gauge: counts downloads currently being streamed to clients.
@@ -530,6 +557,7 @@ class TemporaryFileResponse(CountedFileResponse):
 
 def cleanup():
     prune()
+    now = time.time()
     with LOCK:
         protected = set(ACTIVE_TEMP)
     for path in TEMP_DIR.glob("httpserver_*"):
@@ -540,7 +568,7 @@ def cleanup():
             except OSError:
                 LOGGER.warning("temporary file cleanup failed")
     with database() as c:
-        expired = c.execute("SELECT id,stored_path FROM recycle_items WHERE expires_at<?", (time.time(),)).fetchall()
+        expired = c.execute("SELECT id,stored_path FROM recycle_items WHERE expires_at<?", (now,)).fetchall()
         for row in expired:
             try:
                 stored = Path(row["stored_path"])
@@ -552,8 +580,10 @@ def cleanup():
                 LOGGER.warning("recycle item cleanup failed id=%s", row["id"])
                 continue
             c.execute("DELETE FROM recycle_items WHERE id=?", (row["id"],))
-        c.execute("DELETE FROM audit_logs WHERE created_at<?", (time.time() - 7 * 86400,))
+        c.execute("DELETE FROM audit_logs WHERE created_at<?", (now - 7 * 86400,))
         c.execute("DELETE FROM audit_logs WHERE id < COALESCE((SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET ?),0)", (AUDIT_MAX_ROWS - 1,))
+        c.execute("DELETE FROM share_visits WHERE expires_at<?", (now,))
+        c.execute("DELETE FROM share_links WHERE (expires_at<? OR revoked_at<?)", (now - 90 * 86400, now - 90 * 86400))
 
 def maintenance():
     while not STOP.wait(60):
@@ -625,11 +655,19 @@ def error_response(request, status, message, code, headers=None):
                          "retryable": status in (503, 504)}, "request_id": getattr(request.state, "request_id", "")},
                         status_code=status, headers=headers)
 
+def request_log_path(request):
+    parts = request.url.path.split("/")
+    if len(parts) > 2 and parts[1] == "s":
+        parts[2] = "[token]"
+    if len(parts) > 4 and parts[1:4] == ["api", "public", "shares"]:
+        parts[4] = "[token]"
+    return "/".join(parts)
+
 @app.exception_handler(StarletteHTTPException)
 async def http_error(request, exc):
     if exc.status_code >= 400:
         await asyncio.to_thread(audit, "request_rejected", request, getattr(request.state, "user", None),
-                                request.url.path, "denied", str(exc.detail))
+                                request_log_path(request), "denied", str(exc.detail))
     return error_response(request, exc.status_code, exc.detail, f"HTTP_{exc.status_code}", exc.headers)
 
 @app.exception_handler(RequestValidationError)
@@ -638,7 +676,7 @@ async def validation_error(request, exc):
 
 @app.exception_handler(Exception)
 async def unexpected_error(request, exc):
-    LOGGER.error("request_id=%s path=%s", getattr(request.state, "request_id", ""), request.url.path,
+    LOGGER.error("request_id=%s path=%s", getattr(request.state, "request_id", ""), request_log_path(request),
                  exc_info=(type(exc), exc, exc.__traceback__))
     status, code, message = 500, "INTERNAL_ERROR", "服务内部错误，请查看诊断日志"
     if isinstance(exc, PermissionError):
@@ -650,7 +688,7 @@ async def unexpected_error(request, exc):
     elif isinstance(exc, sqlite3.OperationalError):
         status, code, message = 503, "DATABASE_BUSY", "数据库忙或不可用，请稍后重试"
     await asyncio.to_thread(audit, "request_error", request, getattr(request.state, "user", None),
-                            request.url.path, "error", code)
+                            request_log_path(request), "error", code)
     return error_response(request, status, message, code)
 
 @app.middleware("http")
@@ -709,6 +747,15 @@ class PermissionInput(BaseModel):
     upload: bool = False
     modify: bool = False
     delete: bool = False
+    share: bool = False
+class ShareCreate(BaseModel):
+    path: str = Field(min_length=3, max_length=4096)
+    expires_in_hours: int = Field(default=24, ge=1, le=720)
+    max_accesses: int | None = Field(default=10, ge=1, le=10000)
+    password: str = Field(default="", max_length=128)
+    allow_download: bool = True
+class ShareUnlock(BaseModel):
+    password: str = Field(max_length=128)
 
 class FileAction(BaseModel):
     path: str = Field(min_length=3, max_length=4096)
@@ -721,11 +768,16 @@ class BatchAction(BaseModel):
 @app.get("/")
 @app.get("/login")
 @app.get("/files")
+@app.get("/shares")
 @app.get("/admin/")
 @app.get("/manageCenter")
 @app.get("/logs")
 def index():
     return FileResponse(STATIC_DIR / "index.html")
+
+@app.get("/s/{token}")
+def public_share_page(token: str):
+    return FileResponse(STATIC_DIR / "share.html")
 
 @app.get("/api/health")
 async def health():
@@ -1513,10 +1565,13 @@ def add_root(request: Request, data: RootInput):
 @app.put("/api/admin/share-roots/{root_id}")
 def update_root(request: Request, root_id: int, data: RootInput):
     user = admin_user(request)
-    root_by_id(root_id)
+    existing = root_by_id(root_id)
     path = validated_root(data)
     try:
-        execute_write("UPDATE share_roots SET name=?,path=? WHERE id=?", (data.name.strip() or path.name or str(path), str(path), root_id))
+        with database() as c:
+            c.execute("UPDATE share_roots SET name=?,path=? WHERE id=?", (data.name.strip() or path.name or str(path), str(path), root_id))
+            if path != Path(existing["path"]).resolve():
+                c.execute("UPDATE share_links SET revoked_at=COALESCE(revoked_at,?) WHERE root_id=?", (time.time(), root_id))
     except sqlite3.IntegrityError:
         raise HTTPException(409, "该目录已共享")
     invalidate_search_cache()
@@ -1547,10 +1602,368 @@ def set_permissions(request: Request, root_id: int, user_id: int, data: Permissi
     with database() as c:
         if not c.execute("SELECT 1 FROM users WHERE id=? AND role='user'", (user_id,)).fetchone():
             raise HTTPException(404, "普通用户不存在")
-        c.execute('INSERT OR REPLACE INTO root_permissions(user_id,root_id,browse,download,upload,modify,"delete") VALUES(?,?,?,?,?,?,?)',
+        c.execute('INSERT OR REPLACE INTO root_permissions(user_id,root_id,browse,download,upload,modify,"delete",share) VALUES(?,?,?,?,?,?,?,?)',
                   (user_id, root_id, *(getattr(data, key) for key in PERMISSIONS)))
+        if not data.browse or not data.share:
+            c.execute("UPDATE share_links SET revoked_at=COALESCE(revoked_at,?) WHERE creator_id=? AND root_id=?",
+                      (time.time(), user_id, root_id))
     audit("permissions_update", request, user, f"r/{root_id}/user/{user_id}")
     return {"ok": True}
+
+def share_cookie_name(share_id):
+    return "hs_share_" + share_id
+
+def share_row_for_token(token):
+    if not token or len(token) > 128:
+        raise HTTPException(404, "分享链接不存在或已失效")
+    with database() as c:
+        row = c.execute("SELECT * FROM share_links WHERE token_hash=?", (token_digest(token),)).fetchone()
+    if not row:
+        raise HTTPException(404, "分享链接不存在或已失效")
+    return dict(row)
+
+def public_share_access(request, token, password=None):
+    initial = share_row_for_token(token)
+    now = time.time()
+    if initial["revoked_at"] is not None or initial["expires_at"] <= now:
+        raise HTTPException(410, "分享链接已过期或已撤销")
+    cookie_name = share_cookie_name(initial["id"])
+    visitor = request.cookies.get(cookie_name, "")
+    visitor_hash = token_digest(visitor) if visitor else ""
+    with database() as c:
+        visit = c.execute("SELECT expires_at FROM share_visits WHERE share_id=? AND visitor_hash=?",
+                          (initial["id"], visitor_hash)).fetchone() if visitor_hash else None
+    known_visitor = bool(visit and visit["expires_at"] > now)
+    if not known_visitor and initial["max_accesses"] is not None and initial["access_count"] >= initial["max_accesses"]:
+        raise HTTPException(410, "分享链接已达到访问次数上限")
+    password_valid = not initial["password_hash"]
+    if not known_visitor and initial["password_hash"]:
+        if password is None:
+            raise HTTPException(401, "请输入正确的分享密码")
+        key = (request.client.host if request.client else "unknown", "share:" + initial["id"])
+        attempt_at = time.monotonic()
+        with LOCK:
+            state = LOGIN_FAILURES.get(key, {"times": [], "blocked_until": 0})
+            if state["blocked_until"] > attempt_at:
+                raise HTTPException(429, "密码尝试过多，请稍后重试",
+                                    headers={"Retry-After": str(max(1, int(state["blocked_until"] - attempt_at)))})
+        password_valid = verify_password(password, initial["password_hash"])
+        with LOCK:
+            if password_valid:
+                LOGIN_FAILURES.pop(key, None)
+            else:
+                state = LOGIN_FAILURES.setdefault(key, {"times": [], "blocked_until": 0})
+                state["times"] = [value for value in state["times"] if attempt_at - value < LOGIN_WINDOW_SECONDS] + [attempt_at]
+                if len(state["times"]) >= LOGIN_MAX_FAILURES:
+                    state["blocked_until"] = attempt_at + LOGIN_LOCKOUT_SECONDS
+                LOGIN_FAILURES.move_to_end(key)
+                while len(LOGIN_FAILURES) > MAX_LOGIN_KEYS:
+                    LOGIN_FAILURES.popitem(last=False)
+        if not password_valid:
+            raise HTTPException(401, "请输入正确的分享密码")
+
+    new_cookie = None
+    with database() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute("SELECT * FROM share_links WHERE id=?", (initial["id"],)).fetchone()
+        if not row or row["revoked_at"] is not None or row["expires_at"] <= now:
+            raise HTTPException(410, "分享链接已过期或已撤销")
+        visit = c.execute("SELECT expires_at FROM share_visits WHERE share_id=? AND visitor_hash=?",
+                          (row["id"], visitor_hash)).fetchone() if visitor_hash else None
+        known_visitor = bool(visit and visit["expires_at"] > now)
+        if not known_visitor:
+            if row["max_accesses"] is not None and row["access_count"] >= row["max_accesses"]:
+                raise HTTPException(410, "分享链接已达到访问次数上限")
+            if row["password_hash"] and not password_valid:
+                raise HTTPException(401, "请输入正确的分享密码")
+            new_cookie = secrets.token_urlsafe(32)
+            visitor_hash = token_digest(new_cookie)
+            c.execute("INSERT INTO share_visits(share_id,visitor_hash,created_at,expires_at) VALUES(?,?,?,?)",
+                      (row["id"], visitor_hash, now, now + SHARE_VISIT_TTL_SECONDS))
+            c.execute("UPDATE share_links SET access_count=access_count+1,last_access_at=? WHERE id=?",
+                      (now, row["id"]))
+        else:
+            c.execute("UPDATE share_visits SET expires_at=? WHERE share_id=? AND visitor_hash=?",
+                      (now + SHARE_VISIT_TTL_SECONDS, row["id"], visitor_hash))
+            c.execute("UPDATE share_links SET last_access_at=? WHERE id=?", (now, row["id"]))
+        row = c.execute("SELECT * FROM share_links WHERE id=?", (row["id"],)).fetchone()
+    request.state.share_cookie = new_cookie or visitor
+    return dict(row)
+
+def attach_share_cookie(response, request, link, token):
+    value = getattr(request.state, "share_cookie", None)
+    if value:
+        response.set_cookie(share_cookie_name(link["id"]), value, max_age=SHARE_VISIT_TTL_SECONDS,
+                            httponly=True, secure=request.url.scheme == "https", samesite="strict",
+                            path=f"/api/public/shares/{token}")
+    return response
+
+def assert_share_active(token):
+    row = share_row_for_token(token)
+    if row["revoked_at"] is not None or row["expires_at"] <= time.time():
+        raise HTTPException(410, "分享链接已过期或已撤销")
+    return row
+
+def share_relative_parts(value):
+    if not value:
+        return []
+    if len(value) > 4096 or value.startswith("/") or "\\" in value or ":" in value or "\x00" in value:
+        raise HTTPException(400, "分享路径无效")
+    parts = value.split("/")
+    if any(not part or part in (".", "..") or part.startswith(".") for part in parts):
+        raise HTTPException(404, "分享内容不存在")
+    for part in parts:
+        safe_name(part)
+    return parts
+
+def resolve_public_share_target(link, relative_path=""):
+    root = Path(root_by_id(link["root_id"])["path"]).resolve()
+    base_parts = [part for part in link["target_path"].split("/") if part]
+    base = root.joinpath(*base_parts)
+    check_tree(root, base)
+    if not base.exists():
+        raise HTTPException(410, "分享内容已移动或删除")
+    base_resolved = base.resolve()
+    if (base_resolved != root and root not in base_resolved.parents) or base_resolved == DATA or DATA in base_resolved.parents:
+        raise HTTPException(410, "分享内容已不可用")
+    parts = share_relative_parts(relative_path)
+    if link["target_type"] == "file" and parts:
+        raise HTTPException(404, "分享内容不存在")
+    target = base.joinpath(*parts)
+    check_tree(root, target)
+    resolved = target.resolve()
+    if (resolved != base_resolved and base_resolved not in resolved.parents) or resolved == DATA or DATA in resolved.parents:
+        raise HTTPException(404, "分享内容不存在")
+    if not target.exists() or not (target.is_file() or target.is_dir()):
+        raise HTTPException(404, "分享内容不存在")
+    return root, base_resolved, target, resolved
+
+def public_share_payload(link, target, relative_path, page, page_size):
+    common = {"name": target.name or Path(root_by_id(link["root_id"])["path"]).name,
+              "type": "folder" if target.is_dir() else "file",
+              "path": relative_path, "expires_at": link["expires_at"],
+              "access_count": link["access_count"], "max_accesses": link["max_accesses"],
+              "allow_download": bool(link["allow_download"]),
+              "can_view": target.is_file() and target.suffix.lower() in VIEW_EXTENSIONS}
+    if target.is_file():
+        common.update({"size": target.stat().st_size, "modified": target.stat().st_mtime,
+                       "entries": [], "total": 0, "page": 1, "pages": 1})
+        return common
+    if page < 1 or not 1 <= page_size <= 200:
+        raise HTTPException(400, "分页参数无效")
+    rows = []
+    deadline = time.monotonic() + WORK_MAX_SECONDS
+    for child in target.iterdir():
+        if time.monotonic() > deadline or STOP.is_set():
+            raise HTTPException(504, "读取分享目录超时，请重试")
+        if child.name.startswith(".") or is_reparse(child):
+            continue
+        try:
+            resolved = child.resolve()
+            if resolved != target.resolve() and target.resolve() not in resolved.parents:
+                continue
+            if resolved == DATA or DATA in resolved.parents:
+                continue
+            is_dir = child.is_dir()
+            rows.append({"name": child.name, "path": "/".join(filter(None, (relative_path, child.name))),
+                         "type": "folder" if is_dir else "file",
+                         "size": 0 if is_dir else child.stat().st_size,
+                         "modified": child.stat().st_mtime,
+                         "can_view": not is_dir and child.suffix.lower() in VIEW_EXTENSIONS})
+        except (FileNotFoundError, PermissionError, OSError):
+            continue
+        if len(rows) > MAX_INDEX_ENTRIES:
+            raise HTTPException(413, "目录内容过多，请拆分目录后分享")
+    rows.sort(key=lambda item: (item["type"] != "folder", item["name"].casefold()))
+    total = len(rows)
+    start = (page - 1) * page_size
+    common.update({"size": 0, "modified": target.stat().st_mtime, "entries": rows[start:start + page_size],
+                   "total": total, "page": page, "pages": max(1, (total + page_size - 1) // page_size)})
+    return common
+
+def public_preview_file(target):
+    if target.suffix.lower() == ".pdf":
+        return FileResponse(target, media_type="application/pdf", filename=target.name, content_disposition_type="inline")
+    if target.suffix.lower() not in TEXT_EXTENSIONS:
+        raise HTTPException(400, "该格式暂不支持预览")
+    with target.open("rb") as stream:
+        content = stream.read(MAX_PREVIEW_BYTES + 1)
+    return {"name": target.name, "content": content[:MAX_PREVIEW_BYTES].decode("utf-8", errors="replace"),
+            "truncated": len(content) > MAX_PREVIEW_BYTES, "limit_bytes": MAX_PREVIEW_BYTES}
+
+def build_public_share_archive(target):
+    deadline = time.monotonic() + ZIP_MAX_SECONDS
+    with LOCK:
+        if len(ACTIVE_TEMP) >= MAX_TEMP_ARCHIVES:
+            raise HTTPException(503, "临时下载较多，请等待其他下载完成", headers={"Retry-After": "5"})
+        tmp = tempfile.NamedTemporaryFile(prefix="httpserver_share_", suffix=".zip", dir=TEMP_DIR, delete=False)
+        filename = tmp.name
+        tmp.close()
+        ACTIVE_TEMP.add(filename)
+    total = count = 0
+    try:
+        with zipfile.ZipFile(filename, "w", zipfile.ZIP_STORED, allowZip64=True) as archive:
+            for parent, directories, names in os.walk(target, followlinks=False):
+                directories[:] = [name for name in directories if not name.startswith(".") and not is_reparse(Path(parent, name))]
+                if time.monotonic() > deadline or STOP.is_set():
+                    raise HTTPException(504, "打包超时或服务正在停止")
+                for name in names:
+                    if name.startswith("."):
+                        continue
+                    child = Path(parent, name)
+                    if is_reparse(child):
+                        continue
+                    resolved = child.resolve()
+                    if resolved == DATA or DATA in resolved.parents or target.resolve() not in resolved.parents:
+                        continue
+                    count += 1
+                    if count > ZIP_MAX_FILES:
+                        raise HTTPException(413, "打包文件数量超过限制")
+                    relative = child.relative_to(target).as_posix()
+                    with child.open("rb") as source, archive.open(relative, "w", force_zip64=True) as dest:
+                        while chunk := source.read(UPLOAD_CHUNK_BYTES):
+                            total += len(chunk)
+                            if total > ZIP_MAX_BYTES:
+                                raise HTTPException(413, "压缩文件超过大小限制")
+                            dest.write(chunk)
+                            if time.monotonic() > deadline:
+                                raise HTTPException(504, "打包超时")
+        return filename
+    except BaseException:
+        Path(filename).unlink(missing_ok=True)
+        with LOCK:
+            ACTIVE_TEMP.discard(filename)
+        raise
+
+def make_share_qr(url):
+    import qrcode
+    from qrcode.image.svg import SvgPathImage
+    qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=5, border=2)
+    qr.add_data(url)
+    qr.make(fit=True)
+    output = io.BytesIO()
+    qr.make_image(image_factory=SvgPathImage).save(output)
+    return "data:image/svg+xml;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+
+@app.post("/api/shares")
+def create_share(request: Request, data: ShareCreate):
+    user = current_user(request)
+    target, root_id, relative = resolve_path(data.path)
+    check_permission(user, root_id, "browse")
+    check_permission(user, root_id, "share")
+    root = Path(root_by_id(root_id)["path"]).resolve()
+    lexical_target = root.joinpath(*relative.split("/")) if relative else root
+    check_tree(root, lexical_target)
+    if not target.exists() or not (target.is_file() or target.is_dir()):
+        raise HTTPException(404, "文件或文件夹不存在")
+    if data.password and (len(data.password) < 4 or len(data.password.encode("utf-8")) > 512):
+        raise HTTPException(400, "分享密码须为 4 至 512 个 UTF-8 字节")
+    now = time.time()
+    expires_at = now + data.expires_in_hours * 3600
+    token = secrets.token_urlsafe(32)
+    share_id = secrets.token_hex(16)
+    url = str(request.base_url).rstrip("/") + "/s/" + token
+    qr_data_url = make_share_qr(url)
+    with database() as c:
+        c.execute("BEGIN IMMEDIATE")
+        total = c.execute("SELECT COUNT(*) FROM share_links WHERE creator_id=? AND revoked_at IS NULL AND expires_at>?",
+                          (user["id"], now)).fetchone()[0]
+        if total >= MAX_SHARE_LINKS_PER_USER:
+            raise HTTPException(429, "有效分享链接过多，请先撤销或等待过期")
+        c.execute("INSERT INTO share_links(id,token_hash,root_id,target_path,target_type,creator_id,created_at,expires_at,max_accesses,password_hash,allow_download)\n                   VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                  (share_id, token_digest(token), root_id, relative, "folder" if target.is_dir() else "file",
+                   user["id"], now, expires_at, data.max_accesses, hash_password(data.password) if data.password else None,
+                   bool(data.allow_download)))
+    audit("share_create", request, user, f"share:{share_id}", detail=f"target=r/{root_id}/{relative}")
+    return {"ok": True, "id": share_id, "url": url, "qr_data_url": qr_data_url,
+            "expires_at": expires_at, "max_accesses": data.max_accesses, "allow_download": data.allow_download,
+            "password_required": bool(data.password)}
+
+@app.get("/api/shares")
+def get_shares(request: Request):
+    user = current_user(request)
+    with database() as c:
+        if user["role"] == "admin":
+            rows = c.execute("SELECT s.*,r.name AS root_name,u.username AS creator_name FROM share_links s\n                              JOIN share_roots r ON r.id=s.root_id JOIN users u ON u.id=s.creator_id\n                              ORDER BY s.created_at DESC LIMIT 1000").fetchall()
+        else:
+            rows = c.execute("SELECT s.*,r.name AS root_name,u.username AS creator_name FROM share_links s\n                              JOIN share_roots r ON r.id=s.root_id JOIN users u ON u.id=s.creator_id\n                              WHERE s.creator_id=? ORDER BY s.created_at DESC LIMIT 1000", (user["id"],)).fetchall()
+    now = time.time()
+    result = []
+    for row in rows:
+        value = dict(row)
+        status = "active"
+        if value["revoked_at"] is not None:
+            status = "revoked"
+        elif value["expires_at"] <= now:
+            status = "expired"
+        elif value["max_accesses"] is not None and value["access_count"] >= value["max_accesses"]:
+            status = "limit_reached"
+        target_name = value["target_path"].split("/")[-1] if value["target_path"] else value["root_name"]
+        result.append({"id": value["id"], "name": target_name, "type": value["target_type"],
+                       "creator": value["creator_name"], "created_at": value["created_at"],
+                       "expires_at": value["expires_at"], "max_accesses": value["max_accesses"],
+                       "access_count": value["access_count"], "last_access_at": value["last_access_at"],
+                       "password_required": bool(value["password_hash"]),
+                       "allow_download": bool(value["allow_download"]), "status": status})
+    return result
+
+@app.delete("/api/shares/{share_id}")
+def revoke_share(request: Request, share_id: str):
+    user = current_user(request)
+    with database() as c:
+        row = c.execute("SELECT creator_id FROM share_links WHERE id=?", (share_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "分享链接不存在")
+        if user["role"] != "admin" and row["creator_id"] != user["id"]:
+            raise HTTPException(403, "只能撤销自己创建的分享链接")
+        c.execute("UPDATE share_links SET revoked_at=COALESCE(revoked_at,?) WHERE id=?", (time.time(), share_id))
+    audit("share_revoke", request, user, f"share:{share_id}")
+    return {"ok": True}
+
+@app.get("/api/public/shares/{token}")
+async def read_public_share(request: Request, response: Response, token: str, path: str = "", page: int = 1, page_size: int = 50):
+    link = await asyncio.to_thread(public_share_access, request, token)
+    _, _, _, target = await asyncio.to_thread(resolve_public_share_target, link, path)
+    result = await run_work("browse", public_share_payload, link, target, path, page, page_size)
+    attach_share_cookie(response, request, link, token)
+    return result
+
+@app.post("/api/public/shares/{token}/unlock")
+def unlock_public_share(request: Request, response: Response, token: str, data: ShareUnlock):
+    link = public_share_access(request, token, data.password)
+    attach_share_cookie(response, request, link, token)
+    return {"ok": True}
+
+@app.get("/api/public/shares/{token}/view")
+async def view_public_share(request: Request, response: Response, token: str, path: str = ""):
+    link = await asyncio.to_thread(public_share_access, request, token)
+    _, _, _, target = await asyncio.to_thread(resolve_public_share_target, link, path)
+    if not target.is_file():
+        raise HTTPException(400, "请选择一个文件进行预览")
+    result = await run_work("preview", public_preview_file, target)
+    if isinstance(result, Response):
+        return attach_share_cookie(result, request, link, token)
+    attach_share_cookie(response, request, link, token)
+    return result
+
+@app.get("/api/public/shares/{token}/download")
+async def download_public_share(request: Request, token: str, path: str = ""):
+    initial = share_row_for_token(token)
+    if not initial["allow_download"]:
+        raise HTTPException(403, "创建者未允许下载")
+    link = await asyncio.to_thread(public_share_access, request, token)
+    _, _, _, target = await asyncio.to_thread(resolve_public_share_target, link, path)
+    if target.is_file():
+        return attach_share_cookie(CountedFileResponse(target, filename=target.name), request, link, token)
+    archive = await run_work("zip", build_public_share_archive, target)
+    try:
+        # Recheck expiry and revocation after potentially long archive preparation.
+        await asyncio.to_thread(assert_share_active, token)
+        return attach_share_cookie(TemporaryFileResponse(archive, filename=target.name + ".zip"), request, link, token)
+    except BaseException:
+        with LOCK:
+            discard_ticket({"archive": archive})
+        raise
 
 @app.get("/api/admin/audit")
 def get_audit(request: Request, errors_only: bool = False, limit: int = 100,
