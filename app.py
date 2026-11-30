@@ -1,4 +1,4 @@
-"""HttpServer 1.4: local file sharing with bounded work and file management."""
+"""HttpServer 1.5.1: local file sharing with user-controlled one-click shares."""
 import asyncio
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import quote
 import zipfile
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -30,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-APP_VERSION = "1.4.0.0"
+APP_VERSION = "1.5.1.0"
 EXE_DIR = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", EXE_DIR))
 DATA = Path(os.getenv("HTTPSERVER_DATA_DIR", str(EXE_DIR / "data"))).resolve()
@@ -48,10 +49,6 @@ SESSION_ABSOLUTE_TTL_SECONDS = 7 * 86400
 MAX_SESSIONS = 4096
 TICKET_TTL_SECONDS = 60
 MAX_TICKETS = 4096
-LOGIN_MAX_FAILURES = 5
-LOGIN_WINDOW_SECONDS = 300
-LOGIN_LOCKOUT_SECONDS = 600
-MAX_LOGIN_KEYS = 4096
 CACHE_TTL_SECONDS = 10
 MAX_CACHE_ENTRIES = 8
 MAX_INDEX_ENTRIES = 100_000
@@ -81,7 +78,6 @@ if not LOGGER.handlers:
 LOCK = threading.RLock()
 SESSIONS = OrderedDict()
 TICKETS = OrderedDict()
-LOGIN_FAILURES = OrderedDict()
 SEARCH_CACHE = OrderedDict()
 ACTIVE_TEMP = set()
 STOP = threading.Event()
@@ -158,7 +154,8 @@ def init_db():
           id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL,
           role TEXT NOT NULL, can_browse INTEGER NOT NULL DEFAULT 1,
           can_download INTEGER NOT NULL DEFAULT 1, must_change_password INTEGER NOT NULL DEFAULT 0,
-          can_rename INTEGER NOT NULL DEFAULT 0, can_delete INTEGER NOT NULL DEFAULT 0);
+          can_rename INTEGER NOT NULL DEFAULT 0, can_delete INTEGER NOT NULL DEFAULT 0,
+          can_share INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS share_roots (id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT UNIQUE NOT NULL);
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS root_permissions (
@@ -184,18 +181,21 @@ def init_db():
             c.execute("ALTER TABLE users ADD COLUMN can_rename INTEGER NOT NULL DEFAULT 0")
         if "can_delete" not in columns:
             c.execute("ALTER TABLE users ADD COLUMN can_delete INTEGER NOT NULL DEFAULT 0")
+        if "can_share" not in columns:
+            c.execute("ALTER TABLE users ADD COLUMN can_share INTEGER NOT NULL DEFAULT 0")
         if first_install:
             for name, password, role in (("admin", "admin123", "admin"), ("guest", "guest123", "user")):
                 c.execute("INSERT INTO users(username,password,role,must_change_password) VALUES(?,?,?,0)",
                           (name, hash_password(password), role))
         for row in c.execute("SELECT id,password FROM users").fetchall():
             if not row["password"].startswith("pbkdf2_sha256$"):
-                c.execute("UPDATE users SET password=?,must_change_password=1 WHERE id=?",
+                c.execute("UPDATE users SET password=?,must_change_password=0 WHERE id=?",
                           (hash_password(row["password"]), row["id"]))
         if not c.execute("SELECT 1 FROM settings WHERE key='removed_program_root'").fetchone():
             c.execute("DELETE FROM share_roots WHERE name='程序目录'")
             c.execute("INSERT INTO settings VALUES('removed_program_root','1')")
-        c.execute("PRAGMA user_version=1400")
+        c.execute("UPDATE users SET must_change_password=0 WHERE must_change_password<>0")
+        c.execute("PRAGMA user_version=1501")
 
 init_db()
 DUMMY_HASH = hash_password(secrets.token_urlsafe(24))
@@ -210,7 +210,12 @@ def audit(action, request=None, user=None, path="", result="ok", detail=""):
     LOGGER.info("%s user=%r result=%s path=%r", action, (user or {}).get("username", ""), result, path[:2048])
 
 def public_user(row):
-    return {key: row[key] for key in ("id", "username", "role", "can_browse", "can_download", "must_change_password", "can_rename", "can_delete")}
+    value = {key: row[key] for key in ("id", "username", "role", "can_browse", "can_download", "must_change_password", "can_rename", "can_delete", "can_share")}
+    if value["role"] == "admin":
+        for key in ("can_browse", "can_download", "can_rename", "can_delete", "can_share"):
+            value[key] = 1
+    value["must_change_password"] = 0
+    return value
 
 def token_digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
@@ -235,9 +240,6 @@ def prune(now=None):
             if value["expires_at"] <= now or value["session"] not in SESSIONS:
                 TICKETS.pop(key, None)
                 discard_ticket(value)
-        for key, value in list(LOGIN_FAILURES.items()):
-            if value["blocked_until"] <= now and (not value["times"] or now - value["times"][-1] >= LOGIN_WINDOW_SECONDS):
-                LOGIN_FAILURES.pop(key, None)
         for key, value in list(SEARCH_CACHE.items()):
             if value[0] <= now:
                 SEARCH_CACHE.pop(key, None)
@@ -246,7 +248,7 @@ def extract_token(request):
     value = request.headers.get("authorization", "")
     return value[7:].strip() if value.lower().startswith("bearer ") else ""
 
-def current_user(request, allow_password_change=False):
+def current_user(request):
     key = token_digest(extract_token(request))
     now = time.monotonic()
     with LOCK:
@@ -261,8 +263,6 @@ def current_user(request, allow_password_change=False):
         raise HTTPException(401, "账号已失效")
     user = public_user(row)
     request.state.user, request.state.session = user, key
-    if user["must_change_password"] and not allow_password_change:
-        raise HTTPException(403, "请先修改初始密码", headers={"X-Password-Change-Required": "1"})
     with LOCK:
         if key not in SESSIONS:
             raise HTTPException(401, "会话已注销")
@@ -274,6 +274,16 @@ def admin_user(request):
     if user["role"] != "admin":
         raise HTTPException(403, "需要管理员权限")
     return user
+
+def is_primary_admin(user):
+    return user["role"] == "admin" and user["username"] == "admin"
+
+def manageable_user(actor, target):
+    return is_primary_admin(actor) or target["role"] != "admin" or target["id"] == actor["id"]
+
+def require_manageable_user(actor, target):
+    if not is_primary_admin(actor) and target["role"] == "admin":
+        raise HTTPException(403, "只能管理普通用户账号")
 
 def is_local_client(client_host: str) -> bool:
     try:
@@ -467,6 +477,7 @@ def list_files(user, value="", query="", page=1, page_size=20, sort="name", orde
                 perm_cache[rid] = permissions(user, rid)
             item["can_modify"] = perm_cache[rid]["modify"]
             item["can_delete"] = perm_cache[rid]["delete"]
+            item["can_share"] = bool(user.get("can_share"))
         return page_result(result, page, page_size, sort, order, "", True)
     if not value:
         shared = [entry for entry in roots() if permissions(user, entry["id"])["browse"]]
@@ -481,7 +492,8 @@ def list_files(user, value="", query="", page=1, page_size=20, sort="name", orde
                 perms = permissions(user, entry["id"])
                 items.append({"name": entry["name"], "path": vp, "type": "folder", "size": 0,
                               "modified": 0, "extension": "", "can_view": False, "hidden": is_hidden(vp, hidden),
-                              "can_modify": perms["modify"], "can_delete": perms["delete"]})
+                              "can_modify": perms["modify"], "can_delete": perms["delete"],
+                              "can_share": bool(user.get("can_share"))})
             return page_result(items, page, page_size, sort, order, "", False)
     path, root_id, _ = resolve_path(value)
     check_permission(user, root_id, "browse")
@@ -504,7 +516,10 @@ def list_files(user, value="", query="", page=1, page_size=20, sort="name", orde
     for item in items:
         item["can_modify"] = perms["modify"]
         item["can_delete"] = perms["delete"]
-    return page_result(items, page, page_size, sort, order, value, False)
+        item["can_share"] = bool(user.get("can_share"))
+    result = page_result(items, page, page_size, sort, order, value, False)
+    result["can_share"] = bool(user.get("can_share"))
+    return result
 
 class CountedFileResponse(FileResponse):
     # Real-time gauge: counts downloads currently being streamed to clients.
@@ -700,6 +715,9 @@ class UserInput(BaseModel):
     can_download: bool = True
     can_rename: bool = False
     can_delete: bool = False
+    can_share: bool = False
+class ShareLinkInput(BaseModel):
+    path: str = Field(min_length=3, max_length=4096)
 class RootInput(BaseModel):
     name: str = Field(default="", max_length=128)
     path: str = Field(min_length=1, max_length=2048)
@@ -746,28 +764,14 @@ async def health():
 def login(request: Request, data: Login):
     key = (request.client.host if request.client else "unknown", data.username.casefold())
     now = time.monotonic()
-    with LOCK:
-        state = LOGIN_FAILURES.get(key, {"times": [], "blocked_until": 0})
-        if state["blocked_until"] > now:
-            raise HTTPException(429, "登录失败过多，请稍后重试",
-                                headers={"Retry-After": str(max(1, int(state["blocked_until"] - now)))})
     with database() as c:
         row = c.execute("SELECT * FROM users WHERE username=?", (data.username,)).fetchone()
     valid = verify_password(data.password, row["password"] if row else DUMMY_HASH)
     if not row or not valid:
-        with LOCK:
-            state = LOGIN_FAILURES.setdefault(key, {"times": [], "blocked_until": 0})
-            state["times"] = [t for t in state["times"] if now - t < LOGIN_WINDOW_SECONDS] + [now]
-            if len(state["times"]) >= LOGIN_MAX_FAILURES:
-                state["blocked_until"] = now + LOGIN_LOCKOUT_SECONDS
-            LOGIN_FAILURES.move_to_end(key)
-            while len(LOGIN_FAILURES) > MAX_LOGIN_KEYS:
-                LOGIN_FAILURES.popitem(last=False)
         audit("login", request, {"username": data.username}, path=data.username, result="denied")
         raise HTTPException(401, "账号或密码错误")
     raw = secrets.token_urlsafe(32)
     with LOCK:
-        LOGIN_FAILURES.pop(key, None)
         prune()
         while len(SESSIONS) >= MAX_SESSIONS:
             SESSIONS.popitem(last=False)
@@ -779,7 +783,20 @@ def login(request: Request, data: Login):
 
 @app.get("/api/account")
 def account(request: Request):
-    return current_user(request, allow_password_change=True)
+    return current_user(request)
+
+@app.post("/api/share-link")
+def create_share_link(request: Request, data: ShareLinkInput):
+    user = current_user(request)
+    if user["role"] != "admin" and not user["can_share"]:
+        raise HTTPException(403, "管理员未授予分享权限")
+    target, root_id, _ = resolve_path(data.path)
+    check_permission(user, root_id, "browse")
+    if not target.exists() or not (target.is_file() or target.is_dir()):
+        raise HTTPException(404, "文件或文件夹不存在")
+    url = str(request.base_url).rstrip("/") + "/files?path=" + quote(data.path, safe="/")
+    audit("share_link", request, user, data.path)
+    return {"url": url}
 
 @app.post("/api/logout")
 def logout(request: Request):
@@ -791,7 +808,7 @@ def logout(request: Request):
 
 @app.post("/api/account/password")
 def change_password(request: Request, data: PasswordChange):
-    user = current_user(request, allow_password_change=True)
+    user = current_user(request)
     validate_password(data.new_password)
     with database() as c:
         row = c.execute("SELECT password FROM users WHERE id=?", (user["id"],)).fetchone()
@@ -807,17 +824,24 @@ def change_password(request: Request, data: PasswordChange):
 
 @app.get("/api/admin/sessions")
 def sessions(request: Request):
-    admin_user(request)
+    actor = admin_user(request)
     prune()
     with LOCK:
-        return [{key: value[key] for key in ("id", "user_id", "username", "created_at", "client_ip")} for value in SESSIONS.values()]
+        values = list(SESSIONS.values())
+    with database() as c:
+        allowed = {row["id"] for row in c.execute("SELECT * FROM users") if manageable_user(actor, row)}
+    return [{key: value[key] for key in ("id", "user_id", "username", "created_at", "client_ip")} for value in values if value["user_id"] in allowed]
 
 @app.delete("/api/admin/sessions/{session_id}")
 def revoke_session(request: Request, session_id: str):
     user = admin_user(request)
+    with database() as c:
+        allowed = {row["id"] for row in c.execute("SELECT * FROM users") if manageable_user(user, row)}
     with LOCK:
         for key, value in list(SESSIONS.items()):
             if value["id"] == session_id:
+                if value["user_id"] not in allowed:
+                    raise HTTPException(403, "只能管理普通用户账号")
                 SESSIONS.pop(key)
         prune()
     audit("session_revoke", request, user)
@@ -887,6 +911,14 @@ def trash_item(user, value):
         raise
     invalidate_search_cache()
     return item_id
+
+@app.get("/api/files/upload-permission")
+def upload_permission(request: Request, path: str):
+    user = current_user(request)
+    target, root_id, _, _ = operation_target(user, path, "upload")
+    if not target.is_dir():
+        raise HTTPException(400, "上传目标必须是目录")
+    return {"allowed": True}
 
 @app.post("/api/files/upload")
 async def upload_file(request: Request, path: str, filename: str, conflict: str = "error"):
@@ -1061,6 +1093,8 @@ def delete_item(request: Request, data: FileAction):
 @app.post("/api/files/delete-batch")
 def delete_batch(request: Request, data: BatchAction):
     user = current_user(request)
+    for value in data.paths:
+        operation_target(user, value, "delete")
     results = []
     for value in data.paths:
         try:
@@ -1192,7 +1226,7 @@ def consume_ticket(request, path, purpose):
         user_id = SESSIONS[value["session"]]["user_id"]
     with database() as c:
         row = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
-    if not row or row["must_change_password"]:
+    if not row:
         with LOCK:
             discard_ticket(value)
         raise HTTPException(401, "账号状态已变更，请重新登录")
@@ -1410,22 +1444,29 @@ def toggle_hidden(request: Request, path: str):
 
 @app.get("/api/admin/users")
 def users(request: Request):
-    admin_user(request)
+    actor = admin_user(request)
     with database() as c:
-        return [public_user(row) for row in c.execute("SELECT * FROM users ORDER BY id")]
+        rows = c.execute("SELECT * FROM users ORDER BY id").fetchall()
+    return [public_user(row) for row in rows if manageable_user(actor, row)]
 
 def validate_user(data):
     if data.role not in ("admin", "user") or not data.username.strip() or data.username != data.username.strip():
         raise HTTPException(400, "用户名或角色无效")
+    if data.username.casefold() == "admin" and data.username != "admin":
+        raise HTTPException(400, "admin 为保留账号名称")
 
 @app.post("/api/admin/users")
 def create_user(request: Request, data: UserInput):
     user = admin_user(request)
     validate_user(data)
+    if data.role == "admin" and not is_primary_admin(user):
+        raise HTTPException(403, "只有 admin 账号可以创建管理员")
     validate_password(data.password)
+    permissions = (True, True, True, True, True) if data.role == "admin" else (
+        data.can_browse, data.can_download, data.can_rename, data.can_delete, data.can_share)
     try:
-        user_id = execute_write("INSERT INTO users(username,password,role,can_browse,can_download,can_rename,can_delete,must_change_password) VALUES(?,?,?,?,?,?,?,0)",
-                               (data.username, hash_password(data.password), data.role, data.can_browse, data.can_download, data.can_rename, data.can_delete))
+        user_id = execute_write("INSERT INTO users(username,password,role,can_browse,can_download,can_rename,can_delete,can_share,must_change_password) VALUES(?,?,?,?,?,?,?,?,0)",
+                               (data.username, hash_password(data.password), data.role, *permissions))
     except sqlite3.IntegrityError:
         raise HTTPException(409, "用户名已存在")
     audit("user_create", request, user, str(user_id))
@@ -1435,6 +1476,8 @@ def create_user(request: Request, data: UserInput):
 def update_user(request: Request, user_id: int, data: UserInput):
     user = admin_user(request)
     validate_user(data)
+    if data.role == "admin" and not is_primary_admin(user):
+        raise HTTPException(403, "只有 admin 账号可以设置管理员权限")
     if data.password:
         validate_password(data.password)
     try:
@@ -1442,12 +1485,17 @@ def update_user(request: Request, user_id: int, data: UserInput):
             row = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
             if not row:
                 raise HTTPException(404, "用户不存在")
+            require_manageable_user(user, row)
+            if row["username"].casefold() == "admin" and (data.username != row["username"] or data.role != "admin"):
+                raise HTTPException(400, "admin 账号不能改名或降级")
             if row["role"] == "admin" and data.role != "admin" and c.execute("SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0] <= 1:
                 raise HTTPException(400, "必须保留至少一个管理员")
-            c.execute("UPDATE users SET username=?,role=?,can_browse=?,can_download=?,can_rename=?,can_delete=?,password=?,must_change_password=? WHERE id=?",
-                      (data.username, data.role, data.can_browse, data.can_download, data.can_rename, data.can_delete,
+            permissions = (True, True, True, True, True) if data.role == "admin" else (
+                data.can_browse, data.can_download, data.can_rename, data.can_delete, data.can_share)
+            c.execute("UPDATE users SET username=?,role=?,can_browse=?,can_download=?,can_rename=?,can_delete=?,can_share=?,password=?,must_change_password=? WHERE id=?",
+                      (data.username, data.role, *permissions,
                        hash_password(data.password) if data.password else row["password"],
-                       0 if data.password else row["must_change_password"], user_id))
+                       0, user_id))
     except sqlite3.IntegrityError:
         raise HTTPException(409, "用户名已存在")
     revoke_user(user_id)
@@ -1461,6 +1509,7 @@ def delete_user(request: Request, user_id: int):
         row = c.execute("SELECT role FROM users WHERE id=?", (user_id,)).fetchone()
         if not row:
             raise HTTPException(404, "用户不存在")
+        require_manageable_user(user, {"id": user_id, "role": row["role"]})
         if row["role"] == "admin":
             raise HTTPException(400, "管理员账号不可直接删除")
         c.execute("DELETE FROM users WHERE id=?", (user_id,))
@@ -1610,7 +1659,7 @@ def main():
         def show_message():
             import ctypes
             ctypes.windll.user32.MessageBoxW(None,
-                f"HttpServer {APP_VERSION}\n\n本机访问 http://localhost:{port}\n局域网用户请使用本机 IP。\n初始账号 admin / admin123，首次登录须修改密码。\n关闭提示不会停止服务。",
+                f"HttpServer {APP_VERSION}\n\n本机访问 http://localhost:{port}\n局域网用户请使用本机 IP。\n初始账号 admin / admin123，可登录后自行修改密码。\n关闭提示不会停止服务。",
                 "HttpServer", 0x40)
         threading.Thread(target=show_message, daemon=True).start()
     uvicorn.run(app, host="0.0.0.0", port=port, timeout_keep_alive=5, access_log=False)

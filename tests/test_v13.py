@@ -65,7 +65,6 @@ def env(tmp_path, monkeypatch):
     with server.database() as c:
         rid = c.execute("INSERT INTO share_roots(name,path) VALUES('测试共享',?)", (str(share),)).lastrowid
     with server.LOCK:
-        server.LOGIN_FAILURES.clear()
         server.SEARCH_CACHE.clear()
         server.ACTIVE_TEMP.clear()
     with TestClient(server.app, raise_server_exceptions=False) as client:
@@ -102,16 +101,17 @@ def test_plaintext_migration_preserves_rows_and_backup(env):
         with server.database() as c:
             row=c.execute("SELECT * FROM users WHERE id=1").fetchone()
             assert server.verify_password("legacy-plain-password",row["password"])
-            assert row["must_change_password"]==1
+            assert row["must_change_password"]==0
             assert c.execute("SELECT name FROM share_roots WHERE id=5").fetchone()[0]=="legacy"
             assert all(row[0].startswith("pbkdf2_sha256$") for row in c.execute("SELECT password FROM users"))
         server.init_db()  # Idempotent migration
     assert (env["data"]/"pre-v1.3-backup.db").exists()
 
-def test_first_login_forces_change_and_revokes_all_sessions(env):
+def test_legacy_password_flag_does_not_block_and_voluntary_change_revokes_sessions(env):
     with server.database() as c:
         c.execute("UPDATE users SET must_change_password=1 WHERE username='admin'")
-    assert get(env,"/api/admin/users",True).status_code==403
+    assert get(env,"/api/admin/users",True).status_code==200
+    assert get(env,"/api/account",True).json()["must_change_password"] == 0
     r=env["client"].post("/api/account/password",headers=env["ap"],json={"current_password":ADMIN_PASSWORD,"new_password":"New-V13-password-strong"})
     assert r.status_code==200
     assert get(env,"/api/account",True).status_code==401
@@ -150,21 +150,48 @@ def test_session_cap(env,monkeypatch):
     assert len(server.SESSIONS)==3
     assert get(env,"/api/account",True).status_code==401
 
-def test_login_lockout_full_duration(env,monkeypatch):
-    for _ in range(server.LOGIN_MAX_FAILURES):
-        assert env["client"].post("/api/login",json={"username":"guest","password":"wrong"}).status_code==401
-    key=("testclient","guest")
-    server.LOGIN_FAILURES[key]["times"]=[time.monotonic()-server.LOGIN_WINDOW_SECONDS-1]
-    r=env["client"].post("/api/login",json={"username":"guest","password":GUEST_PASSWORD})
-    assert r.status_code==429 and int(r.headers["Retry-After"])>0
-    server.LOGIN_FAILURES[key]["blocked_until"]=0
-    assert env["client"].post("/api/login",json={"username":"guest","password":GUEST_PASSWORD}).status_code==200
+def test_repeated_wrong_password_does_not_lock_out_valid_login(env):
+    for _ in range(12):
+        r = env["client"].post("/api/login", json={"username": "guest", "password": "wrong"})
+        assert r.status_code == 401 and "Retry-After" not in r.headers
+    assert env["client"].post("/api/login", json={"username": "guest", "password": GUEST_PASSWORD}).status_code == 200
+
+def test_batch_delete_checks_permission_before_mutating(env):
+    uid = get(env, "/api/account").json()["id"]
+    env["client"].put(f"/api/admin/share-roots/{env['rid']}/permissions/{uid}", headers=env["ap"], json={"browse": True, "download": True, "delete": False})
+    response = env["client"].post("/api/files/delete-batch", headers=env["gp"], json={"paths": [path(env, "hello.txt")]})
+    assert response.status_code == 403
+    assert response.json()["detail"] == "没有该共享目录的操作权限"
+    assert (env["share"] / "hello.txt").exists()
 
 def test_admin_revoke_session(env):
     sessions=get(env,"/api/admin/sessions",True).json()
     item=next(s for s in sessions if s["username"]=="guest")
     assert env["client"].delete("/api/admin/sessions/"+item["id"],headers=env["ap"]).status_code==200
     assert get(env,"/api/account").status_code==401
+
+def test_admin_permissions_override_denied_defaults_and_directory_acl(env):
+    client, headers = env["client"], env["ap"]
+    with server.database() as c:
+        uid = c.execute("SELECT id FROM users WHERE username='admin'").fetchone()[0]
+        c.execute("UPDATE users SET can_browse=0,can_download=0,can_rename=0,can_delete=0,can_share=0 WHERE id=?", (uid,))
+        c.execute('INSERT OR REPLACE INTO root_permissions(user_id,root_id,browse,download,upload,modify,"delete") VALUES(?,?,0,0,0,0,0)', (uid, env["rid"]))
+    account = get(env, "/api/account", True).json()
+    assert all(account[key] for key in ("can_browse", "can_download", "can_rename", "can_delete", "can_share"))
+    listing = get(env, "/api/files", True, params={"path": path(env)}).json()
+    assert listing["can_share"] and all(item["can_modify"] and item["can_delete"] and item["can_share"] for item in listing["items"])
+    assert get(env, "/api/files/view", True, params={"path": path(env, "hello.txt")}).status_code == 200
+    assert get(env, "/api/files/download", True, params={"path": path(env, "hello.txt")}).status_code == 200
+    assert client.post("/api/share-link", headers=headers, json={"path": path(env, "hello.txt")}).status_code == 200
+    assert client.post("/api/files/folders", headers=headers, json={"path": path(env), "name": "target"}).status_code == 200
+    assert client.post("/api/files/upload", headers=headers, params={"path": path(env), "filename": "admin.txt"}, content=b"admin upload").status_code == 200
+    assert client.patch("/api/files/item", headers=headers, json={"path": path(env, "admin.txt"), "name": "renamed.txt"}).status_code == 200
+    for operation, target in (("copy", "hello.txt"), ("move", "renamed.txt")):
+        result = client.post("/api/files/" + operation, headers=headers, json={"paths": [path(env, target)], "destination": path(env, "target")})
+        assert result.status_code == 200 and all(item["ok"] for item in result.json()["results"])
+    deleted = client.request("DELETE", "/api/files/item", headers=headers, json={"path": path(env, "target/renamed.txt")})
+    assert deleted.status_code == 200
+    assert client.post("/api/recycle-bin/" + deleted.json()["id"] + "/restore", headers=headers).status_code == 200
 
 @pytest.mark.parametrize("url",["/api/admin/users","/api/admin/share-roots","/api/admin/sessions","/api/admin/audit","/api/admin/diagnostics"])
 def test_admin_routes_reject_guest(env,url):
@@ -385,7 +412,7 @@ def test_visibility_inherited_in_list_and_search(env):
 
 def test_healthy_and_degraded_status(env,monkeypatch):
     r=env["client"].get("/api/health")
-    assert r.status_code==200 and r.json()["version"]=="1.4.0.0" and r.json()["disk_free_bytes"]>0
+    assert r.status_code==200 and r.json()["version"]=="1.5.1.0" and r.json()["disk_free_bytes"]>0
     monkeypatch.setattr(server,"database",lambda:(_ for _ in ()).throw(sqlite3.OperationalError("broken")))
     r=env["client"].get("/api/health")
     assert r.status_code==503 and r.json()["status"]=="degraded" and "broken" not in r.text

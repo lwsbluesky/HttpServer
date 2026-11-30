@@ -1,7 +1,8 @@
 "use strict";
 const app=document.querySelector("#app"), modal=document.querySelector("#modal"),
   modalTitle=document.querySelector("#modalTitle"),modalBody=document.querySelector("#modalBody");
-let state={page:location.pathname==="/manageCenter"?"admin":location.pathname==="/logs"?"logs":"files",path:"",q:"",pageNo:1,pageSize:20,sort:"name",order:"asc",selected:new Set(),uploadMessage:"",logFilter:{username:"",action:"",result:"",start:"",end:""},sideCollapsed:localStorage.getItem("httpserver.side")==="1"};
+const initialPath=new URLSearchParams(location.search).get("path")||"";
+let state={page:location.pathname==="/manageCenter"?"admin":location.pathname==="/logs"?"logs":"files",path:initialPath,q:"",pageNo:1,pageSize:20,sort:"name",order:"asc",selected:new Set(),uploadMessage:"",logFilter:{username:"",action:"",result:"",start:"",end:""},sideCollapsed:localStorage.getItem("httpserver.side")==="1"};
 let user=null, pending=0, lastRetry=null;
 const token=()=>sessionStorage.getItem("httpserver.token")||"";
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -15,7 +16,7 @@ async function api(url,opt={},retry=true){
   try{
     const response=await fetch(url,{...opt,signal:controller.signal,headers:{...(opt.headers||{}),Authorization:"Bearer "+token()}});
     if(response.status===401){if(!url.endsWith("/login")){forget();login()}throw Error("账号或密码错误，或登录已过期")}
-    if(response.headers.get("X-Password-Change-Required")==="1"){passwordPage(true);throw Error("请先修改密码")}
+    if(response.status===403)throw Error("权限不足，请联系管理员")
     if(!response.ok){const d=await response.json().catch(()=>({}));throw Error(d.detail||"请求失败 ("+response.status+")")}
     if(opt.blob)return response.blob();
     return response.json();
@@ -31,8 +32,8 @@ async function api(url,opt={},retry=true){
 function login(){
   app.innerHTML=`<div class="login"><form class="loginbox" id="loginForm"><h1>HttpServer</h1><p>局域网文件共享系统</p><label>用户名<input name="username" class="input" required maxlength="64" autocomplete="username"></label><label>密码<input name="password" class="input" type="password" required autocomplete="current-password"></label><button class="btn" type="submit">登录</button><p id="formError" class="error" role="alert"></p></form></div>`;
 }
-function passwordPage(required=false){
-  app.innerHTML=`<div class="login logindark"><form class="loginbox" id="passwordForm"><button type="button" class="pwclose" data-action="closePassword" aria-label="关闭">✕ 关闭</button><h1>修改密码</h1><p>${required?"当前账号须先修改密码才能继续。":"修改后所有已登录设备均需重新登录。"}</p><label>当前密码<input name="current" class="input" type="password" required autocomplete="current-password"></label><label>新密码（至少12个字符）<input name="password" class="input" type="password" required minlength="12" autocomplete="new-password"></label><label>确认新密码<input name="confirm" class="input" type="password" required minlength="12" autocomplete="new-password"></label><button class="btn" type="submit">更新密码</button>${button("退出登录","logout")}<p id="formError" class="error" role="alert"></p></form></div>`;
+function passwordPage(){
+  app.innerHTML=`<div class="login logindark"><form class="loginbox" id="passwordForm"><button type="button" class="pwclose" data-action="closePassword" aria-label="关闭">✕ 关闭</button><h1>修改密码</h1><p>修改后所有已登录设备均需重新登录。</p><label>当前密码<input name="current" class="input" type="password" required autocomplete="current-password"></label><label>新密码（至少12个字符）<input name="password" class="input" type="password" required minlength="12" autocomplete="new-password"></label><label>确认新密码<input name="confirm" class="input" type="password" required minlength="12" autocomplete="new-password"></label><button class="btn" type="submit">更新密码</button>${button("退出登录","logout")}<p id="formError" class="error" role="alert"></p></form></div>`;
 }
 const NAV_ICONS={
   files:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
@@ -43,7 +44,7 @@ const navItem=(page,label)=>`<button type="button" class="navitem${state.page===
 function shell(){
   app.innerHTML=`<div class="shell${state.sideCollapsed?" side-collapsed":""}"><aside class="side"><button type="button" class="sideToggle" data-action="toggleSide" data-tip="${state.sideCollapsed?"展开边栏":"收缩边栏"}" aria-label="收缩或展开侧边栏">${state.sideCollapsed?"»":"«"}</button><div class="logo">Http<span>Server</span></div><div class="nav">${navItem("files","文件浏览")}${user.role==="admin"?navItem("admin","管理中心")+navItem("logs","日志"):""}</div></aside><div class="user-panel"><div class="welcome">欢迎，${esc(user.username)}</div>${button("修改密码","password")}${button("退出","logout")}</div><main class="main" id="main"></main></div>`;
 }
-async function render(){if(!user)return login();if(user.must_change_password)return passwordPage(true);if((state.page==="admin"||state.page==="logs")&&user.role!=="admin"){state.page="files";history.replaceState(null,"","/files");notice("浏览和下载权限不包含管理权限，已返回文件页。",true)}shell();await refresh()}
+async function render(){if(!user)return login();if((state.page==="admin"||state.page==="logs")&&user.role!=="admin"){state.page="files";history.replaceState(null,"","/files");notice("浏览和下载权限不包含管理权限，已返回文件页。",true)}shell();await refresh()}
 async function refresh(loadingText="正在加载…"){
   const main=document.querySelector("#main");if(!main)return;
   main.innerHTML=`<p role="status">${esc(loadingText)}</p>`;
@@ -59,9 +60,19 @@ async function files(){
   const [d,health]=await Promise.all([api("/api/files?path="+encodeURIComponent(state.path)+"&q="+encodeURIComponent(state.q)+"&page="+state.pageNo+"&page_size="+state.pageSize+"&sort="+state.sort+"&order="+state.order),user.role==="admin"?api("/api/health").catch(()=>null):Promise.resolve(null)]);
   if(!state.q)state.path=d.path;
   state.pageNo=Math.min(d.pages,Math.max(1,state.pageNo));
-  document.querySelector("#main").innerHTML=`<div class="top"><h1>文件浏览</h1></div>${user.role==="admin"?healthBar(health):""}<form id="searchForm" class="bar"><input class="input search" name="q" aria-label="搜索文件名" value="${esc(state.q)}" maxlength="256" placeholder="文件名搜索，支持 * 和 ?"><button class="btn">搜索</button>${button("清除","clear")}${button("刷新","refresh")}</form><div class="bar"><label>排序 <select class="input" id="sortSelect"><option value="name" ${state.sort==="name"?"selected":""}>名称</option><option value="size" ${state.sort==="size"?"selected":""}>大小</option><option value="modified" ${state.sort==="modified"?"selected":""}>修改时间</option><option value="type" ${state.sort==="type"?"selected":""}>类型</option></select></label><label>顺序 <select class="input" id="orderSelect"><option value="asc" ${state.order==="asc"?"selected":""}>升序</option><option value="desc" ${state.order==="desc"?"selected":""}>降序</option></select></label>${button("上传文件","pickUpload")}${button("上传文件夹","pickFolder")}${button("新建文件夹","newFolder")}${button("回收站","recycle")}${state.selected.size?button("下载所选","downloadBatch")+button("移动","moveBatch")+button("删除所选","deleteBatch","","danger"):""}<input id="uploadFiles" type="file" multiple hidden><input id="uploadFolder" type="file" webkitdirectory multiple hidden></div><div id="uploadProgress" class="statusline" ${state.uploadMessage?"":"hidden"}>${esc(state.uploadMessage)}</div><div class="card" style="padding:16px"><div>${crumbs()}<p class="muted">共 ${d.total} 项</p></div><div class="scroll"><table class="table"><thead><tr><th><input id="selectAll" type="checkbox" aria-label="选择本页"></th><th>名称</th><th>路径</th><th>大小</th><th>修改时间</th><th>操作</th></tr></thead><tbody>${d.items.map(x=>`<tr><td><input type="checkbox" data-select="${esc(x.path)}" ${state.selected.has(x.path)?"checked":""}></td><td>${x.type==="folder"?button("📁 "+x.name,"folder",x.path):esc(x.name)}</td><td>${esc(x.path)}</td><td>${x.type==="folder"?"—":fmt(x.size)}</td><td>${x.modified?new Date(x.modified*1000).toLocaleString():"—"}</td><td class="actions">${x.can_view?button("预览","view",x.path):""}${button(x.type==="folder"?"打包下载":"下载","download",x.path)}${x.can_modify?button("改名","rename",x.path):""}${x.can_delete?button("删除","deleteItem",x.path,"danger"):""}${user.role==="admin"?button(x.hidden?"取消隐藏":"隐藏","hide",x.path):""}</td></tr>`).join("")||'<tr><td colspan="6" class="empty">没有符合条件的文件，或没有可访问的共享目录。</td></tr>'}</tbody></table></div><div class="paging"><span>第 ${d.page}/${d.pages} 页</span><div>${d.page>1?button("上一页","page",String(d.page-1)):""}${d.page<d.pages?button("下一页","page",String(d.page+1)):""}</div></div></div>`;
+  document.querySelector("#main").innerHTML=`<div class="top"><h1>文件浏览</h1></div>${user.role==="admin"?healthBar(health):""}<form id="searchForm" class="bar"><input class="input search" name="q" aria-label="搜索文件名" value="${esc(state.q)}" maxlength="256" placeholder="文件名搜索，支持 * 和 ?"><button class="btn">搜索</button>${button("清除","clear")}${button("刷新","refresh")}</form><div class="bar"><label>排序 <select class="input" id="sortSelect"><option value="name" ${state.sort==="name"?"selected":""}>名称</option><option value="size" ${state.sort==="size"?"selected":""}>大小</option><option value="modified" ${state.sort==="modified"?"selected":""}>修改时间</option><option value="type" ${state.sort==="type"?"selected":""}>类型</option></select></label><label>顺序 <select class="input" id="orderSelect"><option value="asc" ${state.order==="asc"?"selected":""}>升序</option><option value="desc" ${state.order==="desc"?"selected":""}>降序</option></select></label>${button("上传文件","pickUpload")}${button("上传文件夹","pickFolder")}${button("新建文件夹","newFolder")}${button("回收站","recycle")}${d.can_share?button("分享当前目录","share",state.path,"share"):""}${state.selected.size?button("下载所选","downloadBatch")+button("移动","moveBatch")+button("删除所选","deleteBatch","","danger"):""}<input id="uploadFiles" type="file" multiple hidden><input id="uploadFolder" type="file" webkitdirectory multiple hidden></div><div id="uploadProgress" class="statusline" ${state.uploadMessage?"":"hidden"}>${esc(state.uploadMessage)}</div><div class="card" style="padding:16px"><div>${crumbs()}<p class="muted">共 ${d.total} 项</p></div><div class="scroll"><table class="table"><thead><tr><th><input id="selectAll" type="checkbox" aria-label="选择本页"></th><th>名称</th><th>路径</th><th>大小</th><th>修改时间</th><th>操作</th></tr></thead><tbody>${d.items.map(x=>`<tr><td><input type="checkbox" data-select="${esc(x.path)}" ${state.selected.has(x.path)?"checked":""}></td><td>${x.type==="folder"?button("📁 "+x.name,"folder",x.path):esc(x.name)}</td><td>${esc(x.path)}</td><td>${x.type==="folder"?"—":fmt(x.size)}</td><td>${x.modified?new Date(x.modified*1000).toLocaleString():"—"}</td><td class="actions">${x.can_view?button("预览","view",x.path):""}${button(x.type==="folder"?"打包下载":"下载","download",x.path)}${x.can_share?button("分享","share",x.path,"share"):""}${x.can_modify?button("改名","rename",x.path):""}${x.can_delete?button("删除","deleteItem",x.path,"danger"):""}${user.role==="admin"?button(x.hidden?"取消隐藏":"隐藏","hide",x.path):""}</td></tr>`).join("")||'<tr><td colspan="6" class="empty">没有符合条件的文件，或没有可访问的共享目录。</td></tr>'}</tbody></table></div><div class="paging"><span>第 ${d.page}/${d.pages} 页</span><div>${d.page>1?button("上一页","page",String(d.page-1)):""}${d.page<d.pages?button("下一页","page",String(d.page+1)):""}</div></div></div>`;
 }
-function showModal(title,html){modalTitle.textContent=title;modalBody.innerHTML=html;modal.classList.remove("hidden")}
+async function copyShareUrl(url){
+  try{
+    if(navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(url);
+    else {const area=document.createElement("textarea");area.value=url;area.style.position="fixed";area.style.opacity="0";document.body.append(area);try{area.focus();area.select();if(!document.execCommand("copy"))throw Error("copy failed")}finally{area.remove()}}
+    notice("分享链接已复制到剪贴板");
+  }catch{prompt("复制分享链接",url)}
+}
+async function copySharePath(path){
+  const result=await api("/api/share-link",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});
+  await copyShareUrl(result.url);
+}function showModal(title,html){modalTitle.textContent=title;modalBody.innerHTML=html;modal.classList.remove("hidden")}
 let conflictResolve=null;
 function closeModal(){modal.classList.add("hidden");if(conflictResolve){const r=conflictResolve;conflictResolve=null;r(null)}}
 async function download(path){
@@ -74,12 +85,19 @@ function uploadOne(file,targetPath,name,conflict,onProgress){
   return new Promise((resolve,reject)=>{
     const xhr=new XMLHttpRequest();xhr.open("POST","/api/files/upload?path="+encodeURIComponent(targetPath)+"&filename="+encodeURIComponent(name)+"&conflict="+conflict);
     xhr.setRequestHeader("Authorization","Bearer "+token());xhr.upload.onprogress=e=>{if(e.lengthComputable)onProgress(e.loaded,e.total)};
-    xhr.onload=()=>{let body={};try{body=JSON.parse(xhr.responseText)}catch{};if(xhr.status>=200&&xhr.status<300)resolve(body);else reject(Error(body.detail||"上传失败 ("+xhr.status+")"))};
+    xhr.onload=()=>{let body={};try{body=JSON.parse(xhr.responseText)}catch{};if(xhr.status>=200&&xhr.status<300)resolve(body);else reject(Error(xhr.status===403?"权限不足，请联系管理员":body.detail||"上传失败 ("+xhr.status+")"))};
     xhr.onerror=()=>reject(Error("网络连接失败，上传未完成"));xhr.onabort=()=>reject(Error("上传已取消"));xhr.send(file);
   });
 }
+async function checkUploadPermission(isFolder){
+  try{await api("/api/files/upload-permission?path="+encodeURIComponent(state.path));return true}
+  catch(error){notice(error.message==="权限不足，请联系管理员"?(isFolder?"上传文件夹功能不足，请联系管理员":"上传文件权限不足，请联系管理员"):error.message,true);return false}
+}
 async function uploadFiles(fileList){
   const files=Array.from(fileList);if(!files.length)return;
+  const isFolder=files.some(file=>file.webkitRelativePath);
+  const permissionError=isFolder?"上传文件夹功能不足，请联系管理员":"上传文件权限不足，请联系管理员";
+  if(!await checkUploadPermission(isFolder))return;
   const choice=await new Promise(resolve=>{conflictResolve=resolve;
     showModal("上传同名文件处理",`<form id="conflictForm"><p>目标位置存在同名文件时：</p><div class="conflictopts"><label><input type="radio" name="conflict" value="rename" checked>自动改名（推荐，保留原文件）</label><label><input type="radio" name="conflict" value="overwrite">覆盖（替换原文件）</label><label><input type="radio" name="conflict" value="skip">跳过（不上传该文件）</label><label><input type="radio" name="conflict" value="error">报错（记入失败列表）</label></div><div class="formrow"><button class="btn" type="submit">开始上传</button><button class="btn secondary" type="button" data-action="cancelUpload">取消</button></div></form>`)});
   if(!choice)return;
@@ -89,7 +107,7 @@ async function uploadFiles(fileList){
       const parts=(file.webkitRelativePath||file.name).split("/");const name=parts.pop();let folder=state.path;
       for(const part of parts){const next=folder+"/"+part;try{await api("/api/files/folders",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:folder,name:part})})}catch(e){if(!/同名目录已存在|exist|409/i.test(e.message))throw e}folder=next}
       await uploadOne(file,folder,name,choice,(part)=>{box.textContent=`${file.name} · ${fmt(loaded+part)} / ${fmt(total)} · ${complete+1}/${files.length}`});loaded+=file.size;complete++;
-    }catch(e){failures.push(file.name+": "+e.message);loaded+=file.size}
+    }catch(e){if(e.message==="权限不足，请联系管理员"){notice(permissionError,true);state.uploadMessage="";box.hidden=true;return}failures.push(file.name+": "+e.message);loaded+=file.size}
   }
   state.uploadMessage=failures.length?`完成 ${complete}/${files.length}，失败 ${failures.length}：${failures.join("；")}`:`上传完成：${complete} 个文件，共 ${fmt(total)}`;
   state.pageNo=1;await refresh();
@@ -125,13 +143,30 @@ function healthBar(health){
   const chips=Object.entries(tasks).map(([k,n])=>`<span class="chip ${n>0?"on":""}"><i>${esc(labels[k]||k)}</i><b>${n}</b></span>`).join("");
   return `<div class="healthbar card"><div class="stats"><div class="stat"><span class="k">版本</span><span class="v">${esc(health.version)}</span></div><div class="stat"><span class="k">已运行</span><span class="v">${fmtUptime(health.uptime_seconds)}</span></div><div class="stat"><span class="k">数据库</span><span class="v ${health.database==="ok"?"ok":"bad"}">${esc(health.database)}</span></div><div class="stat"><span class="k">可用空间</span><span class="v">${fmt(health.disk_free_bytes)}</span></div></div><div class="tasks"><span class="k">活动任务</span><div class="chips">${chips}</div><span class="tasksum ${total?"on":""}">${total?`共 ${total} 个进行中`:"当前空闲"}</span></div></div>`;
 }
+function placeAdminDiagnostics(){
+  const main=document.querySelector("#main"),control=main.querySelector('[data-action="diagnostics"]');
+  if(!control)return;
+  control.remove();
+  const module=document.createElement("section");module.className="card";module.style.cssText="padding:16px;margin-top:16px";
+  const heading=document.createElement("h2");heading.textContent="诊断工具";module.append(heading,control);main.append(module);
+  main.querySelectorAll('[data-action="revoke"]').forEach(button=>button.parentElement.classList.add("sessionrow"));
+}
 async function admin(){
   const [users,roots,sessions]=await Promise.all([api("/api/admin/users"),api("/api/admin/share-roots"),api("/api/admin/sessions")]);
-  document.querySelector("#main").innerHTML=`<h1>管理中心</h1>${button("导出诊断包","diagnostics")}<div class="card" style="padding:16px;margin-top:16px"><h2>用户与权限</h2>${button("新建用户","user","0")}<div class="scroll"><table class="table"><thead><tr><th>账号</th><th>角色</th><th>默认浏览</th><th>默认下载</th><th>默认改名</th><th>默认删除</th><th>操作</th></tr></thead><tbody>${users.map(u=>`<tr><td>${esc(u.username)}</td><td>${esc(u.role)}</td><td>${u.can_browse?"允许":"禁止"}</td><td>${u.can_download?"允许":"禁止"}</td><td>${u.can_rename?"允许":"禁止"}</td><td>${u.can_delete?"允许":"禁止"}</td><td>${button("编辑 / 重置密码","user",String(u.id))}${u.role!=="admin"?button("删除账号","deleteUser",String(u.id),"danger"):""}</td></tr>`).join("")}</tbody></table></div></div><div class="card" style="padding:16px;margin-top:16px"><h2>共享目录</h2><form id="rootForm" class="bar"><input name="name" class="input" placeholder="显示名称"><input name="path" class="input search" required placeholder="服务主机上的绝对目录路径"><button class="btn">添加</button>${button("浏览文件夹","browseRoot")}</form><p class="muted">现可按目录配置浏览、下载、上传、修改和删除权限。</p>${roots.map(r=>`<div class="rootrow"><span>${esc(r.name)}<br><span class="muted">${esc(r.path)}</span></span>${button("编辑","root",String(r.id))}${button("目录权限","acl",String(r.id))}${button("移除共享","deleteRoot",String(r.id),"danger")}</div>`).join("")}</div><div class="card" style="padding:16px;margin-top:16px"><h2>在线会话</h2>${sessions.map(s=>`<p>${esc(s.username)} · ${esc(s.client_ip)} · ${new Date(s.created_at*1000).toLocaleString()} ${button("强制下线","revoke",s.id)}</p>`).join("")}</div>`;
+
+  document.querySelector("#main").innerHTML=`<div class="top"><h1>管理中心</h1>${button("导出诊断包","diagnostics")}</div><div class="card" style="padding:16px;margin-top:16px"><div class="sectionhead"><h2>用户与权限</h2>${button("新建用户","user","0","primary")}</div><div class="scroll"><table class="table"><thead><tr><th>账号</th><th>角色</th><th>默认浏览</th><th>默认下载</th><th>默认分享</th><th>默认改名</th><th>默认删除</th><th>操作</th></tr></thead><tbody>${users.map(u=>`<tr><td>${esc(u.username)}</td><td>${esc(u.role)}</td><td>${u.can_browse?"允许":"禁止"}</td><td>${u.can_download?"允许":"禁止"}</td><td>${u.can_share?"允许":"禁止"}</td><td>${u.can_rename?"允许":"禁止"}</td><td>${u.can_delete?"允许":"禁止"}</td><td class="actions">${user.username.toLowerCase()==="admin"||u.role!=="admin"?button("编辑 / 重置密码","user",String(u.id)):""}${u.role!=="admin"?button("删除账号","deleteUser",String(u.id),"danger"):""}</td></tr>`).join("")}</tbody></table></div></div><div class="card" style="padding:16px;margin-top:16px"><h2>共享目录</h2><form id="rootForm" class="bar rootform"><input name="name" class="input" placeholder="显示名称"><input name="path" class="input search" required placeholder="服务主机上的绝对目录路径">${button("浏览文件夹","browseRoot","","secondary")}<button class="btn">添加</button></form><p class="muted">可按目录配置浏览、下载、上传、修改和删除权限。</p>${roots.map(r=>`<div class="rootrow"><span>${esc(r.name)}<br><span class="muted">${esc(r.path)}</span></span><div class="actions">${button("编辑","root",String(r.id))}${button("目录权限","acl",String(r.id))}${button("移除共享","deleteRoot",String(r.id),"danger")}</div></div>`).join("")}</div><div class="card" style="padding:16px;margin-top:16px"><h2>在线会话</h2>${sessions.map(s=>`<p>${esc(s.username)} · ${esc(s.client_ip)} · ${new Date(s.created_at*1000).toLocaleString()} ${button("强制下线","revoke",s.id)}</p>`).join("")}</div>`;
+  placeAdminDiagnostics();
+}
+function syncAdminPermissions(){
+  const form=document.querySelector("#userForm");if(!form)return;
+  const admin=form.elements.role.value==="admin";
+  form.querySelectorAll(".checkgrid input").forEach(input=>{if(admin)input.checked=true;input.disabled=admin});
 }
 async function userEditor(id){
-  const users=await api("/api/admin/users"),u=users.find(x=>x.id===+id)||{id:0,username:"",role:"user",can_browse:1,can_download:1,can_rename:0,can_delete:0};
-  showModal(u.id?"编辑用户":"新建用户",`<form id="userForm" data-id="${u.id}"><label>账号<input class="input" name="username" required maxlength="64" value="${esc(u.username)}"></label><p><label>${u.id?"重置密码（留空保持原密码）":"初始密码"}<input class="input" name="password" type="password" autocomplete="new-password" ${u.id?"":"required"} minlength="12"></label></p><label>角色<select class="input" name="role"><option value="user" ${u.role==="user"?"selected":""}>普通用户</option><option value="admin" ${u.role==="admin"?"selected":""}>管理员</option></select></label><p><label><input name="browse" type="checkbox" ${u.can_browse?"checked":""}>默认允许浏览</label> <label><input name="download" type="checkbox" ${u.can_download?"checked":""}>默认允许下载</label> <label><input name="rename" type="checkbox" ${u.can_rename?"checked":""}>允许改名</label> <label><input name="delete" type="checkbox" ${u.can_delete?"checked":""}>允许删除</label></p><p class="muted">修改后该用户所有会话立即注销。改名权限同时包含移动；删除为移入回收站（30 天可恢复）。勾选仅作为默认权限，目录权限可单独覆盖。</p><button class="btn">保存</button><p class="error" id="modalError" role="alert"></p></form>`);
+  const users=await api("/api/admin/users"),u=users.find(x=>x.id===+id)||{id:0,username:"",role:"user",can_browse:1,can_download:1,can_share:0,can_rename:0,can_delete:0};
+  showModal(u.id?"编辑用户":"新建用户",`<form id="userForm" class="userform" data-id="${u.id}"><div class="usergrid"><label>账号<input class="input" name="username" required maxlength="64" value="${esc(u.username)}"></label><label>${u.id?"重置密码（留空保持原密码）":"初始密码"}<input class="input" name="password" type="password" autocomplete="new-password" ${u.id?"":"required"} minlength="12"></label><label>角色<select class="input" name="role"><option value="user" ${u.role==="user"?"selected":""}>普通用户</option><option value="admin" ${u.role==="admin"?"selected":""}>管理员</option></select></label></div><div class="checkgrid"><label><input name="browse" type="checkbox" ${u.can_browse?"checked":""}>默认允许浏览</label><label><input name="download" type="checkbox" ${u.can_download?"checked":""}>默认允许下载</label><label><input name="share" type="checkbox" ${u.can_share?"checked":""}>默认允许分享</label><label><input name="rename" type="checkbox" ${u.can_rename?"checked":""}>允许改名</label><label><input name="delete" type="checkbox" ${u.can_delete?"checked":""}>允许删除</label></div><p class="muted">修改后该用户所有会话立即注销。管理员拥有全部功能；普通用户的勾选项作为默认权限，目录权限可单独覆盖。</p><button class="btn">保存</button><p class="error" id="modalError" role="alert"></p></form>`);
+  if(user.username.toLowerCase()!=="admin"){const option=document.querySelector('#userForm [name="role"] option[value="admin"]');if(option)option.remove()}
+  syncAdminPermissions();
 }
 async function aclEditor(rootId){
   const entries=await api("/api/admin/share-roots/"+rootId+"/permissions");
@@ -158,7 +193,7 @@ document.addEventListener("submit",async event=>{
     else if(form.id==="searchForm"){state.q=String(data.get("q")).trim();state.pageNo=1;await refresh("搜索中，请稍后…")}
     else if(form.id==="logFilterForm"){state.logFilter={username:String(data.get("username")).trim(),action:String(data.get("action")).trim(),result:String(data.get("result")),start:String(data.get("start")),end:String(data.get("end"))};await refresh()}
     else if(form.id==="userForm"){
-      const id=+form.dataset.id;await api("/api/admin/users"+(id?"/"+id:""),{...json({username:data.get("username"),password:data.get("password"),role:data.get("role"),can_browse:data.has("browse"),can_download:data.has("download"),can_rename:data.has("rename"),can_delete:data.has("delete")}),method:id?"PUT":"POST"});
+      const id=+form.dataset.id;await api("/api/admin/users"+(id?"/"+id:""),{...json({username:data.get("username"),password:data.get("password"),role:data.get("role"),can_browse:data.has("browse"),can_download:data.has("download"),can_share:data.has("share"),can_rename:data.has("rename"),can_delete:data.has("delete")}),method:id?"PUT":"POST"});
       closeModal();notice("用户保存成功");await refresh();
     }else if(form.id==="rootForm"||form.id==="editRootForm"){
       const id=form.dataset.id;await api("/api/admin/share-roots"+(id?"/"+id:""),{...json({name:data.get("name"),path:data.get("path")}),method:id?"PUT":"POST"});closeModal();notice("共享目录已保存");await refresh();
@@ -179,12 +214,13 @@ document.addEventListener("click",async event=>{
       case "closePassword":if(user&&!user.must_change_password){await render()}else{forget();login()}break;
       case "logout":await api("/api/logout",{method:"POST"});forget();login();notice("已安全退出");break;
       case "password":passwordPage();break;
+      case "share":await copySharePath(value);break;
       case "folder":state.path=value;state.q="";state.pageNo=1;await refresh();break;
       case "refresh":await refresh();break;
       case "clear":state.q="";state.pageNo=1;await refresh();break;
       case "page":state.pageNo=+value;await refresh();break;
-      case "pickUpload":document.querySelector("#uploadFiles").click();break;
-      case "pickFolder":document.querySelector("#uploadFolder").click();break;
+      case "pickUpload":if(await checkUploadPermission(false))document.querySelector("#uploadFiles").click();break;
+      case "pickFolder":if(await checkUploadPermission(true))document.querySelector("#uploadFolder").click();break;
       case "newFolder":{const name=prompt("文件夹名称");if(name){await api("/api/files/folders",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:state.path,name})});await refresh()}break;}
       case "rename":{const name=prompt("新的名称",value.split("/").pop());if(name){await api("/api/files/item",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:value,name})});await refresh()}break;}
       case "deleteItem":if(confirm("删除该项目？项目会进入回收站。")){await api("/api/files/item",{method:"DELETE",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:value})});state.selected.delete(value);await refresh()}break;
@@ -210,7 +246,8 @@ document.addEventListener("click",async event=>{
   }catch(error){notice(error.message,true)}finally{b.disabled=false}
 });
 document.addEventListener("change",async event=>{
-  if(event.target.id==="uploadFiles"||event.target.id==="uploadFolder"){await uploadFiles(event.target.files);event.target.value=""}
+  if(event.target.matches('#userForm [name="role"]'))syncAdminPermissions();
+  if(event.target.id==="uploadFiles"||event.target.id==="uploadFolder"){try{await uploadFiles(event.target.files)}catch(error){notice(error.message,true)}finally{event.target.value=""}}
   if(event.target.matches("[data-select]")){const p=event.target.dataset.select;event.target.checked?state.selected.add(p):state.selected.delete(p);await refresh()}
   if(event.target.id==="selectAll"){document.querySelectorAll("[data-select]").forEach(c=>{c.checked=event.target.checked;event.target.checked?state.selected.add(c.dataset.select):state.selected.delete(c.dataset.select)});await refresh()}
   if(event.target.id==="sortSelect"){state.sort=event.target.value;state.pageNo=1;await refresh()}

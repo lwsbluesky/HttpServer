@@ -59,7 +59,6 @@ def env(tmp_path, monkeypatch):
     with server.database() as c:
         rid = c.execute("INSERT INTO share_roots(name,path) VALUES('测试共享',?)", (str(share),)).lastrowid
     with server.LOCK:
-        server.LOGIN_FAILURES.clear()
         server.SEARCH_CACHE.clear()
     with TestClient(server.app, raise_server_exceptions=False) as client:
         at = client.post("/api/login", json={"username": "admin", "password": ADMIN_PW}).json()["token"]
@@ -296,6 +295,41 @@ def test_static_assets_contain_fixes():
 
 
 # ---------------- 新账号密码策略 ----------------
+
+def test_secondary_admin_account_boundaries(env):
+    client = env["client"]
+    for name in ("manager1", "manager2"):
+        assert client.post("/api/admin/users", headers=env["ap"], json={"username": name, "password": "manager-password-123", "role": "admin"}).status_code == 200
+    manager = login(env, "manager1", "manager-password-123")
+    rows = client.get("/api/admin/users", headers=env["ap"]).json()
+    ids = {row["username"]: row["id"] for row in rows}
+    visible = client.get("/api/admin/users", headers=manager).json()
+    assert {row["username"] for row in visible} == {"manager1", "guest"}
+    assert all(next(row for row in rows if row["username"] == "manager1")[key] for key in ("can_browse", "can_download", "can_share", "can_rename", "can_delete"))
+    for name in ("admin", "manager1", "manager2"):
+        assert client.put(f"/api/admin/users/{ids[name]}", headers=manager, json={"username": name, "role": "user"}).status_code == 403
+        assert client.delete(f"/api/admin/users/{ids[name]}", headers=manager).status_code == 403
+    assert client.put(f"/api/admin/users/{ids['guest']}", headers=manager, json={"username": "guest", "role": "admin"}).status_code == 403
+    assert client.post("/api/admin/users", headers=manager, json={"username": "manager3", "role": "admin", "password": "manager-password-123"}).status_code == 403
+    assert client.put(f"/api/admin/users/{ids['guest']}", headers=manager, json={"username": "guest", "role": "user", "can_share": True}).status_code == 200
+    assert client.put(f"/api/admin/users/{ids['manager2']}", headers=env["ap"], json={"username": "manager2", "role": "admin", "can_delete": False}).status_code == 200
+    visible_sessions = client.get("/api/admin/sessions", headers=manager).json()
+    assert all(row["username"] in ("manager1", "guest") for row in visible_sessions)
+    primary_session = next(row for row in client.get("/api/admin/sessions", headers=env["ap"]).json() if row["username"] == "admin")
+    assert client.delete("/api/admin/sessions/" + primary_session["id"], headers=manager).status_code == 403
+    with server.database() as c:
+        row = c.execute("SELECT * FROM users WHERE username='manager2'").fetchone()
+        assert all(row[key] for key in ("can_browse", "can_download", "can_share", "can_rename", "can_delete"))
+
+def test_upload_permission_preflight_follows_directory_acl(env):
+    client = env["client"]
+    url = "/api/files/upload-permission"
+    assert client.get(url, params={"path": path(env)}).status_code == 401
+    assert client.get(url, headers=env["gp"], params={"path": path(env)}).status_code == 403
+    assert client.get(url, headers=env["ap"], params={"path": path(env)}).json() == {"allowed": True}
+    gid = next(row["id"] for row in client.get("/api/admin/users", headers=env["ap"]).json() if row["username"] == "guest")
+    client.put(f"/api/admin/share-roots/{env['rid']}/permissions/{gid}", headers=env["ap"], json={"browse": True, "upload": True})
+    assert client.get(url, headers=env["gp"], params={"path": path(env)}).status_code == 200
 
 def test_new_account_no_forced_password_change(env):
     r = env["client"].post("/api/admin/users", headers=env["ap"],
