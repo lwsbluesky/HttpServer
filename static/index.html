@@ -15,4 +15,27 @@
 .table td.actions,.actions{display:flex;flex-wrap:wrap;justify-content:flex-start}
 .formrow .input{min-width:0;width:100%}
 }
-.shareqr{display:block;width:220px;height:220px;max-width:70vw;background:#fff;border-radius:10px;padding:8px;border:1px solid var(--line)}</style></head><body><div id="app"></div><div id="modal" class="modal hidden"><div class="modalbox"><div class="modalhead"><h2 id="modalTitle"></h2><button class="btn secondary" onclick="closeModal()">关闭</button></div><div id="modalBody"></div></div></div><div id="notice" role="status"></div><script src="/static/app.js" defer></script></body></html>
+/* Wide layout and aligned management forms */
+.main{max-width:none;width:100%;margin:0;padding:32px}
+.side{width:255px}
+.user-panel{right:32px}
+.sectionhead{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:14px}
+.sectionhead h2{margin:0}
+.usergrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin:8px 0 18px}
+.usergrid label{display:flex;flex-direction:column;gap:7px;min-width:0;font-weight:600}
+.usergrid .input{width:100%;min-width:0}
+.checkgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 18px;margin:8px 0 18px}
+.checkgrid label{display:flex;align-items:center;gap:8px;min-height:34px}
+.rootform{align-items:center}
+.rootform .input:first-child{flex:0 1 220px}
+.rootform .search{min-width:260px}
+.rootrow>span{flex:1;min-width:0}
+.rootrow>.actions{margin-left:auto;flex:none}
+.sessionrow{display:flex;align-items:center;gap:12px;margin:10px 0}
+.sessionrow>[data-action="revoke"]{margin-left:auto;flex:none}
+.card p:has(>button[data-action="revoke"]){display:flex;align-items:center;gap:12px}
+.card p>button[data-action="revoke"]{margin-left:auto;flex:none}
+.btn.share{background:#16a34a;color:#fff}
+.btn.share:hover{background:#15803d}
+@media(max-width:900px){.usergrid,.checkgrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:760px){.main{width:calc(100% - 90px);padding:18px 12px}.usergrid,.checkgrid{grid-template-columns:1fr}.rootrow>.actions{width:100%;justify-content:flex-end}.rootform .search{min-width:0}}</style></head><body><div id="app"></div><div id="modal" class="modal hidden"><div class="modalbox"><div class="modalhead"><h2 id="modalTitle"></h2><button class="btn secondary" onclick="closeModal()">关闭</button></div><div id="modalBody"></div></div></div><div id="notice" role="status"></div><script src="/static/app.js" defer></script></body></html>

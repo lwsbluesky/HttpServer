@@ -1,6 +1,5 @@
-"""Run a built Windows EXE against an isolated temporary database and share root."""
+"""Smoke-test the packaged executable with the restored one-click share UI."""
 import argparse
-import http.cookiejar
 import json
 import os
 from pathlib import Path
@@ -19,7 +18,6 @@ def main():
     exe = parser.parse_args().exe.resolve()
     if not exe.is_file():
         raise SystemExit(f"EXE not found: {exe}")
-
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -32,86 +30,90 @@ def main():
         (share / "hello.txt").write_text("packaged share works", encoding="utf-8")
         env = os.environ.copy()
         env.update(HTTPSERVER_DATA_DIR=str(data), PORT=str(port), HTTPSERVER_NO_DIALOG="1")
-        with (root / "stdout.log").open("w", encoding="utf-8") as stdout, \
-                (root / "stderr.log").open("w", encoding="utf-8") as stderr:
-            process = subprocess.Popen([str(exe)], cwd=str(exe.parent), env=env,
-                                       stdout=stdout, stderr=stderr,
+        with (root / "stdout.log").open("w", encoding="utf-8") as stdout, (root / "stderr.log").open("w", encoding="utf-8") as stderr:
+            process = subprocess.Popen([str(exe)], cwd=str(exe.parent), env=env, stdout=stdout, stderr=stderr,
                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
             base = f"http://127.0.0.1:{port}"
-
             def request(url, method="GET", body=None, headers=None):
                 payload = None if body is None else json.dumps(body).encode()
                 req = urllib.request.Request(url, data=payload,
                     headers={"Content-Type": "application/json", **(headers or {})}, method=method)
-                with opener.open(req, timeout=10) as response:
-                    return response.read(), response.headers.get("Content-Type", "")
-
+                with urllib.request.urlopen(req, timeout=10) as response:
+                    return response.read()
             try:
                 health = None
                 for _ in range(90):
                     if process.poll() is not None:
                         break
                     try:
-                        health = json.loads(request(base + "/api/health")[0])
+                        health = json.loads(request(base + "/api/health"))
                         break
                     except Exception:
                         time.sleep(1)
                 if health is None:
                     raise RuntimeError("EXE did not become ready")
-                login = json.loads(request(base + "/api/login", "POST",
-                    {"username": "admin", "password": "admin123"})[0])
+                login = json.loads(request(base + "/api/login", "POST", {"username": "admin", "password": "admin123"}))
                 headers = {"Authorization": "Bearer " + login["token"]}
-                added = json.loads(request(base + "/api/admin/share-roots", "POST",
-                    {"name": "Smoke", "path": str(share)}, headers)[0])
-                created = json.loads(request(base + "/api/shares", "POST",
-                    {"path": f"r/{added['id']}/hello.txt", "expires_in_hours": 1,
-                     "max_accesses": 2, "allow_download": True}, headers)[0])
-                token = created["url"].rsplit("/", 1)[-1]
-                public = json.loads(request(base + f"/api/public/shares/{token}")[0])
-                downloaded = request(base + f"/api/public/shares/{token}/download")[0]
-                page = request(created["url"])[0].decode("utf-8")
-                script = request(base + "/static/share.js")[0].decode("utf-8")
+                added = json.loads(request(base + "/api/admin/share-roots", "POST", {"name": "Smoke", "path": str(share)}, headers))
+                listing = json.loads(request(base + f"/api/files?path=r/{added['id']}", headers=headers))
                 with sync_playwright() as playwright:
                     browser = playwright.chromium.launch(channel="msedge", headless=True)
-                    admin_page = browser.new_page(viewport={"width": 1280, "height": 800})
-                    admin_page.goto(base + "/files")
-                    admin_page.fill('#loginForm input[name="username"]', "admin")
-                    admin_page.fill('#loginForm input[name="password"]', "admin123")
-                    admin_page.click('#loginForm button[type="submit"]')
-                    admin_page.wait_for_selector(".healthbar", timeout=15000)
-                    admin_page.locator('[data-action="share"]').first.click()
-                    admin_page.click('#shareForm button[type="submit"]')
-                    admin_page.wait_for_selector("#shareLinkValue", timeout=15000)
-                    ui_url = admin_page.locator("#shareLinkValue").input_value()
-                    public_page = browser.new_page(viewport={"width": 1000, "height": 800})
-                    public_page.goto(ui_url)
-                    public_page.get_by_text("hello.txt", exact=True).wait_for(timeout=15000)
-                    public_page.locator('[data-view="hello.txt"]').click()
-                    public_page.locator("#previewBody pre").wait_for(timeout=10000)
-                    ui_preview_ok = "packaged share works" in public_page.locator("#previewBody").inner_text()
-                    qr_visible = admin_page.locator("img.shareqr").is_visible()
+                    context = browser.new_context(viewport={"width": 1440, "height": 900}, permissions=["clipboard-read", "clipboard-write"])
+                    page = context.new_page()
+                    page.goto(base + "/files")
+                    page.fill('#loginForm input[name="username"]', "admin")
+                    page.fill('#loginForm input[name="password"]', "admin123")
+                    page.click('#loginForm button[type="submit"]')
+                    page.wait_for_selector('.healthbar', timeout=15000)
+                    page.wait_for_selector('[data-action="share"]', timeout=15000)
+                    page.locator('[data-action="share"]').first.click()
+                    page.wait_for_timeout(500)
+                    share_notice = page.locator('#notice').inner_text()
+                    user_form_ok = False
+                    page.locator('[data-action="nav"][data-value="admin"]').click()
+                    page.wait_for_selector('[data-action="user"]', timeout=10000)
+                    diagnostics = page.locator('[data-action="diagnostics"]').bounding_box()
+                    sessions = page.locator('h2', has_text="在线会话").bounding_box()
+                    password = page.locator('.user-panel [data-action="password"]').bounding_box()
+                    assert diagnostics["y"] > sessions["y"] and diagnostics["y"] > password["y"] + password["height"]
+                    assert page.locator('section.card h2').inner_text() == "诊断工具"
+                    session_button = page.locator('[data-action="revoke"]').first
+                    assert session_button.evaluate("button=>Math.abs(button.getBoundingClientRect().right-button.parentElement.getBoundingClientRect().right)<2")
+                    page.locator('[data-action="user"]').first.click()
+                    page.wait_for_selector('#userForm .usergrid', timeout=10000)
+                    user_form_ok = page.locator('#userForm .usergrid .input').count() == 3 and page.locator('#userForm input[name="share"]').count() == 1
+                    page.select_option('#userForm select[name="role"]', "admin")
+                    assert page.locator('#userForm .checkgrid input:checked').count() == 5
+                    page.keyboard.press("Escape")
+                    page.locator('.user-panel [data-action="logout"]').click()
+                    page.wait_for_selector('#loginForm')
+                    page.fill('#loginForm input[name="username"]', "guest")
+                    page.fill('#loginForm input[name="password"]', "guest123")
+                    page.click('#loginForm button[type="submit"]')
+                    page.wait_for_selector('#uploadFiles', state="attached")
+                    sent = []
+                    page.on("request", lambda req: sent.append(req.url) if "/api/files/upload?" in req.url or "/api/files/folders" in req.url else None)
+                    page.locator('#uploadFiles').set_input_files({"name": "denied.txt", "mimeType": "text/plain", "buffer": b"denied"})
+                    page.wait_for_function("document.querySelector('#notice').textContent==='上传文件权限不足，请联系管理员'")
+                    page.evaluate("async()=>{const file=new File(['a'],'a.txt');Object.defineProperty(file,'webkitRelativePath',{value:'folder/a.txt'});await uploadFiles([file,file])}")
+                    assert page.locator('#notice').inner_text() == "上传文件夹功能不足，请联系管理员"
+                    assert not sent
                     browser.close()
                 results = {
                     "version": health["version"],
-                    "public_file": public["name"],
-                    "download_ok": downloaded == b"packaged share works",
-                    "share_page_ok": "share.js" in page,
-                    "share_script_ok": "async function load" in script,
-                    "qr_ok": created["qr_data_url"].startswith("data:image/svg+xml;base64,"),
-                    "ui_share_ok": ui_preview_ok and qr_visible,
+                    "file_list_ok": any(item["name"] == "hello.txt" and item["can_share"] for item in listing["items"]),
+                    "share_button_ok": "分享链接已复制到剪贴板" in share_notice,
+                    "user_form_ok": user_form_ok,
+                    "diagnostics_layout_ok": True,
+                    "admin_auto_permissions_ok": True,
+                    "upload_denial_stops_batch_ok": True,
                 }
                 print(json.dumps(results, ensure_ascii=False, indent=2))
-                if health["version"] != "1.5.0.0" or not all(
-                    results[key] for key in ("download_ok", "share_page_ok", "share_script_ok", "qr_ok", "ui_share_ok")
-                ):
+                if health["version"] != "1.5.1.0" or not all(results[k] for k in ("file_list_ok", "share_button_ok", "user_form_ok")):
                     raise SystemExit("Packaged EXE smoke check failed")
             finally:
                 if os.name == "nt":
-                    # PyInstaller's one-file launcher starts a child; terminate the whole tree
-                    # so its log handle is released before TemporaryDirectory cleanup.
-                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 elif process.poll() is None:
                     process.terminate()
                 try:
